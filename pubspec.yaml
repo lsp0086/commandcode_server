@@ -1,0 +1,42 @@
+name: commandcode_server
+description: "Command Code 本地代理服务：固定地址 + 固定 Key，内置 Command Code API Key 池自动轮换重试，OpenAI / Anthropic / Responses 三协议兼容。"
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.10.7
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  cupertino_icons: ^1.0.8
+
+  # sha1 / sha256:设备指纹派生、session id 派生(对齐官方 CLI 算法)
+  crypto: ^3.0.6
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+  flutter_lints: ^6.0.0
+
+  # 纯 Dart 内核单测(core 层不依赖 Flutter)
+  test: ^1.26.0
+
+  # 全平台启动器图标生成:从一张 PNG 生成 macOS/Windows 图标
+  flutter_launcher_icons: ^0.13.1
+
+flutter:
+  uses-material-design: true
+
+flutter_launcher_icons:
+  image_path: "assets/icon/app_icon.png"
+  macos:
+    generate: true
+    image_path: "assets/icon/app_icon.png"
+  windows:
+    generate: true
+    icon_size: 256
+    image_path: "assets/icon/app_icon.png"

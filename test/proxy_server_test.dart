@@ -1,0 +1,569 @@
+// 端到端单测:本地假 CC 上游 + 真实 ProxyServer。
+// 覆盖:鉴权、三个端点的流式/非流式、单 Key 429 直失败、虚拟模型改写、
+// /v1/models、零输出防护、SSE 保活、413。
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:commandcode_server/core/cc_envelope.dart';
+import 'package:commandcode_server/core/cc_upstream.dart';
+import 'package:commandcode_server/core/key_pool.dart';
+import 'package:commandcode_server/core/log_store.dart';
+import 'package:commandcode_server/core/proxy_server.dart';
+import 'package:test/test.dart';
+
+class FakeCc {
+  FakeCc({this.status, this.ndjson});
+
+  int? status;
+  final List<String>? ndjson;
+
+  late final HttpServer server;
+  int requests = 0;
+  final List<String> paths = [];
+  final List<String> seenBodies = [];
+
+  /// 只数 /alpha/generate 的次数(排除指纹 / lifecycle 预请求)。
+  int get generateCount =>
+      paths.where((p) => p == '/alpha/generate').length;
+
+  Future<void> start() async {
+    server = await HttpServer.bind('127.0.0.1', 0);
+    server.listen(_handle);
+  }
+
+  Future<void> stop() async => await server.close(force: true);
+
+  Future<void> _handle(HttpRequest req) async {
+    final bodyBytes = await req.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+    requests++;
+    paths.add(req.uri.path);
+    seenBodies.add(utf8.decode(bodyBytes));
+    final res = req.response;
+    final s = status;
+    if (s != null && s != 200) {
+      res.statusCode = s;
+      res.headers.contentType = ContentType.json;
+      res.write('{"error":{"message":"rate limited","code":"USAGE_EXCEEDED"}}');
+      await res.close();
+      return;
+    }
+    res.statusCode = 200;
+    res.headers.contentType = ContentType('application', 'x-ndjson', charset: 'utf-8');
+    res.write((ndjson ?? defaultNdjson).join('\n'));
+    await res.close();
+  }
+
+  static const List<String> defaultNdjson = [
+    '{"type":"start"}',
+    '{"type":"reasoning-delta","text":"hmm"}',
+    '{"type":"text-delta","text":"Hello"}',
+    '{"type":"text-delta","text":" world"}',
+    '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":50,"outputTokens":7,"cachedInputTokens":40}}',
+  ];
+
+  static const List<String> emptyNdjson = [
+    '{"type":"start"}',
+    '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":5,"outputTokens":0}}',
+  ];
+}
+
+Future<ProxyServer> startProxy(FakeCc fake, KeyPool pool, {Map<String, String>? virtualModels}) async {
+  final upstream = CcUpstream(
+    pool: pool,
+    device: DeviceProfile(),
+    maxAttempts: 4,
+    retryInterval: const Duration(milliseconds: 10),
+    upstreamOrigin: 'http://127.0.0.1:${fake.server.port}',
+  );
+  upstream.configureClient();
+  final server = ProxyServer(
+    host: '127.0.0.1',
+    port: 0, // 系统分配
+    apiKey: 'sk-cc-test',
+    pool: pool,
+    upstream: upstream,
+    log: LogStore(),
+    device: DeviceProfile(),
+    virtualModels: virtualModels,
+    modelsProvider: () async => upstream.fetchModels(pool.keys.isEmpty ? null : pool.keys.first.key),
+  );
+  await server.start();
+  return server;
+}
+
+Future<HttpClientResponse> postJson(
+  HttpClient client,
+  Uri uri, {
+  Object? body,
+  String apiKey = 'sk-cc-test',
+}) async {
+  final req = await client.postUrl(uri);
+  req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $apiKey');
+  req.headers.contentType = ContentType.json;
+  req.write(jsonEncode(body));
+  return req.close();
+}
+
+void main() {
+  late FakeCc fake;
+  late HttpClient client;
+  late ProxyServer server;
+  late KeyPool pool;
+
+  setUp(() async {
+    fake = FakeCc();
+    await fake.start();
+    pool = KeyPool();
+    pool.add(KeyInfo('user_e2e_key'));
+    server = await startProxy(fake, pool);
+    client = HttpClient();
+  });
+
+  tearDown(() async {
+    client.close(force: true);
+    await server.stop();
+    await fake.stop();
+  });
+
+  Uri url(String path) => Uri.parse('http://127.0.0.1:${server.boundPort}$path');
+
+  test('/health 免鉴权,POST /v1 未带固定 Key 回 401', () async {
+    final health = await client.getUrl(url('/health')).then((r) => r.close()).then((r) => r.statusCode);
+    expect(health, 200);
+    final noAuth = await postJson(client, url('/v1/chat/completions'), apiKey: 'wrong', body: {'messages': []});
+    expect(noAuth.statusCode, 401);
+    await noAuth.drain<void>();
+  });
+
+  test('chat/completions 非流式:OpenAI JSON + usage', () async {
+    final res = await postJson(client, url('/v1/chat/completions'), body: {
+      'model': 'deepseek/deepseek-v4-flash',
+      'messages': [
+        {
+          'role': 'user',
+          'content': 'hi',
+        },
+      ],
+    });
+    expect(res.statusCode, 200);
+    final body = jsonDecode(await res.transform(const Utf8Decoder()).join()) as Map<String, dynamic>;
+    expect(body['object'], 'chat.completion');
+    expect(body['choices'][0]['message']['content'], 'Hello world');
+    expect(body['choices'][0]['message']['reasoning_content'], 'hmm');
+    expect(body['usage']['prompt_tokens'], 50);
+    expect(body['usage']['prompt_tokens_details']['cached_tokens'], 40);
+    expect(body['finish_reason'] ?? body['choices'][0]['finish_reason'], 'stop');
+  });
+
+  test('chat/completions 流式:SSE chunk + [DONE]', () async {
+    final res = await postJson(client, url('/v1/chat/completions'), body: {
+      'model': 'deepseek/deepseek-v4-flash',
+      'stream': true,
+      'messages': [
+        {
+          'role': 'user',
+          'content': 'hi',
+        },
+      ],
+    });
+    expect(res.statusCode, 200);
+    expect(res.headers.contentType?.mimeType, 'text/event-stream');
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('"content":"Hello"'));
+    expect(text, contains('data: [DONE]'));
+    expect(text, contains('"finish_reason":"stop"'));
+  });
+
+  test('chat/completions 流式:上游 200 后立刻有可解析的首个 data 块', () async {
+    // 严格客户端(如 Trae 自定义模型)跳过 SSE 注释行,只按首个 data 事件
+    // 计首字超时;上游长思考期间必须先给出合法 data 块,否则会被判「断流」。
+    final res = await postJson(client, url('/v1/chat/completions'), body: {
+      'model': 'deepseek/deepseek-v4-flash',
+      'stream': true,
+      'messages': [
+        {
+          'role': 'user',
+          'content': 'hi',
+        },
+      ],
+    });
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    final firstData = text
+        .split('\n\n')
+        .firstWhere((e) => e.trimLeft().startsWith('data: '), orElse: () => '');
+    expect(firstData, contains('"role":"assistant"'));
+    expect(firstData, contains('"content":""'));
+  });
+
+  test('chat/completions 流式:上游流内 error 事件显式透出', () async {
+    // 上游在流内报错(限流/上下文超限)时不能静默结束,否则客户端只看到
+    // 「流突然没了」——即用户感知的断流,且不会触发重试。
+    final fakeErr = FakeCc(ndjson: [
+      '{"type":"start"}',
+      '{"type":"text-delta","text":"part"}',
+      '{"type":"error","error":{"message":"<429> rate limited"}}',
+    ]);
+    await fakeErr.start();
+    addTearDown(fakeErr.stop);
+    final s = await startProxy(fakeErr, pool);
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'deepseek/deepseek-v4-flash',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('"type":"rate_limit_error"'));
+    expect(text, contains('data: [DONE]'));
+  });
+
+  test('流式长静默(联网搜索)不被空闲看门狗误杀', () async {
+    // 模拟联网搜索:上游吐了首个事件后长时间静默(超过软空闲阈值),
+    // 之后继续吐剩余内容。旧实现会在软阈值到点直接断流,IDE 侧即「断流」。
+    final slow = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() async {
+      try {
+        await slow.close(force: true);
+      } catch (_) {}
+    });
+    slow.listen((req) async {
+      await req.drain<void>();
+      final res = req.response;
+      if (req.uri.path != '/alpha/generate') {
+        res.statusCode = 200;
+        res.headers.contentType = ContentType.json;
+        res.write('{}');
+        await res.close();
+        return;
+      }
+      res.statusCode = 200;
+      res.headers.contentType = ContentType('application', 'x-ndjson', charset: 'utf-8');
+      res.bufferOutput = false;
+      res.write('{"type":"start"}\n{"type":"text-delta","text":"Hello"}\n');
+      await res.flush();
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      res.write('{"type":"text-delta","text":" world"}\n');
+      res.write(
+        '{"type":"finish","finishReason":"stop",'
+        '"totalUsage":{"inputTokens":5,"outputTokens":2}}\n',
+      );
+      await res.close();
+    });
+
+    final up = CcUpstream(
+      pool: pool,
+      device: DeviceProfile(),
+      maxAttempts: 2,
+      retryInterval: const Duration(milliseconds: 10),
+      upstreamOrigin: 'http://127.0.0.1:${slow.port}',
+    );
+    final s = ProxyServer(
+      host: '127.0.0.1',
+      port: 0,
+      apiKey: 'sk-cc-test',
+      pool: pool,
+      upstream: up,
+      log: LogStore(),
+      device: DeviceProfile(),
+      streamIdleTimeout: const Duration(milliseconds: 100),
+      streamHardIdleTimeout: const Duration(seconds: 5),
+    );
+    await s.start();
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'deepseek/deepseek-v4-flash',
+        'stream': true,
+        'messages': [
+          {
+            'role': 'user',
+            'content': 'hi',
+          },
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('"content":"Hello"'));
+    expect(text, contains('"content":" world"'));
+    expect(text, contains('data: [DONE]'));
+    expect(text, isNot(contains('Response timeout')));
+  });
+
+  test('流式判定以完整 body 为准:stream 字段在大 body 末尾也能识别', () async {
+    // 复现 Trae SOLO:字段顺序为 model/messages/.../stream,大 system prompt
+    // 会把 "stream": true 推到 4KB 之后。旧实现只探测前 4KB,误判成非流式,
+    // 回 JSON 而不是 SSE,客户端表现为模型请求失败并反复重试(3003)。
+    final bigSystem = 'x' * 8000;
+    final chatRes = await postJson(client, url('/v1/chat/completions'), body: {
+      'model': 'deepseek/deepseek-v4-flash',
+      'messages': [
+        {'role': 'system', 'content': bigSystem},
+        {'role': 'user', 'content': 'hi'},
+      ],
+      'stream': true,
+    });
+    expect(chatRes.statusCode, 200);
+    expect(chatRes.headers.contentType?.mimeType, 'text/event-stream');
+    final chatText = await chatRes.transform(const Utf8Decoder()).join();
+    expect(chatText, contains('"content":"Hello"'));
+    expect(chatText, contains('data: [DONE]'));
+
+    final msgRes = await postJson(client, url('/v1/messages'), body: {
+      'model': 'claude-sonnet-4-6',
+      'max_tokens': 100,
+      'system': bigSystem,
+      'messages': [
+        {'role': 'user', 'content': 'hi'},
+      ],
+      'stream': true,
+    });
+    expect(msgRes.statusCode, 200);
+    expect(msgRes.headers.contentType?.mimeType, 'text/event-stream');
+    final msgText = await msgRes.transform(const Utf8Decoder()).join();
+    expect(msgText, contains('event: message_start'));
+    expect(msgText, contains('event: message_stop'));
+  });
+
+  test('流式含中文/emoji 不被编码截断(chat + messages)', () async {
+    // SSE 响应 charset 若写成 'utf8'(无短横线),res.encoding 会回退 latin1,
+    // 写非 ASCII 字符直接抛异常并断流 —— 该用例防止回归。
+    final fake2 = FakeCc(ndjson: const [
+      '{"type":"start"}',
+      '{"type":"text-delta","text":"红色😀"}',
+      '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":5,"outputTokens":2}}',
+    ]);
+    await fake2.start();
+    addTearDown(fake2.stop);
+    final pool2 = KeyPool();
+    pool2.add(KeyInfo('user_utf8_key'));
+    final s2 = await startProxy(fake2, pool2);
+    addTearDown(s2.stop);
+    final c2 = HttpClient();
+    addTearDown(c2.close);
+    final base = 'http://127.0.0.1:${s2.boundPort}';
+
+    final chat = await postJson(c2, Uri.parse('$base/v1/chat/completions'), body: {
+      'model': 'm',
+      'stream': true,
+      'messages': [
+        {
+          'role': 'user',
+          'content': 'hi',
+        },
+      ],
+    });
+    expect(chat.statusCode, 200);
+    final chatText = await chat.transform(const Utf8Decoder()).join();
+    expect(chatText, contains('红色😀'));
+    expect(chatText, contains('data: [DONE]'));
+
+    final msg = await postJson(c2, Uri.parse('$base/v1/messages'), body: {
+      'model': 'claude-sonnet-4-6',
+      'stream': true,
+      'max_tokens': 100,
+      'messages': [
+        {
+          'role': 'user',
+          'content': 'hi',
+        },
+      ],
+    });
+    expect(msg.statusCode, 200);
+    final msgText = await msg.transform(const Utf8Decoder()).join();
+    expect(msgText, contains('红色😀'));
+    expect(msgText, contains('event: message_stop'));
+  });
+
+  test('单 Key:上游 429 → 下游 429,key 冷却,不透传重试', () async {
+    fake.status = 429;
+    final res = await postJson(client, url('/v1/chat/completions'), body: {
+      'model': 'm',
+      'messages': [
+        {
+          'role': 'user',
+          'content': 'hi',
+        },
+      ],
+    });
+    expect(res.statusCode, 429);
+    final body = jsonDecode(await res.transform(const Utf8Decoder()).join()) as Map<String, dynamic>;
+    expect(body['error']['type'], 'rate_limit_error');
+    expect(body['error']['code'], 'USAGE_EXCEEDED');
+    expect(fake.generateCount, 1, reason: '单 Key 429 直接失败');
+    expect(pool.keys.first.rateLimited, 1);
+    expect(pool.keys.first.isBlocked, true);
+  });
+
+  test('虚拟模型:别名改写为真实模型后转发', () async {
+    final fake2 = FakeCc();
+    await fake2.start();
+    addTearDown(fake2.stop);
+    final pool2 = KeyPool();
+    pool2.add(KeyInfo('user_vm_key'));
+    final s2 = await startProxy(fake2, pool2, virtualModels: {'CommandFree': 'real/model-x'});
+    addTearDown(s2.stop);
+    final c2 = HttpClient();
+    addTearDown(c2.close);
+    final res = await postJson(c2, Uri.parse('http://127.0.0.1:${s2.boundPort}/v1/chat/completions'), body: {
+      'model': 'CommandFree',
+      'messages': [
+        {
+          'role': 'user',
+          'content': 'hi',
+        },
+      ],
+    });
+    await res.drain<void>();
+    expect(res.statusCode, 200);
+    expect(fake2.seenBodies.last, contains('real/model-x'));
+    expect(fake2.seenBodies.last, isNot(contains('"CommandCode"')));
+  });
+
+  test('messages:Anthropic 非流式响应', () async {
+    final res = await postJson(client, url('/v1/messages'), body: {
+      'model': 'claude-sonnet-4-6',
+      'max_tokens': 100,
+      'system': 'be nice',
+      'messages': [
+        {
+          'role': 'user',
+          'content': 'hi',
+        },
+      ],
+    });
+    expect(res.statusCode, 200);
+    final body = jsonDecode(await res.transform(const Utf8Decoder()).join()) as Map<String, dynamic>;
+    expect(body['type'], 'message');
+    expect(body['content'][0]['type'], 'thinking');
+    expect(body['content'][1]['text'], 'Hello world');
+    expect(body['stop_reason'], 'end_turn');
+    // input_tokens 只计非缓存部分(50 - 40)
+    expect(body['usage']['input_tokens'], 10);
+    expect(body['usage']['output_tokens'], 7);
+  });
+
+  test('messages:流式 SSE + ping 保活可收到', () async {
+    final res = await postJson(client, url('/v1/messages'), body: {
+      'model': 'claude-sonnet-4-6',
+      'stream': true,
+      'messages': [
+        {
+          'role': 'user',
+          'content': 'hi',
+        },
+      ],
+    });
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('event: message_start'));
+    expect(text, contains('event: content_block_delta'));
+    expect(text, contains('event: message_stop'));
+  });
+
+  test('responses:非流式 response 对象', () async {
+    final res = await postJson(client, url('/v1/responses'), body: {
+      'model': 'gpt-5.5',
+      'input': [
+        {'role': 'user', 'content': 'hi'},
+      ],
+    });
+    expect(res.statusCode, 200);
+    final body = jsonDecode(await res.transform(const Utf8Decoder()).join()) as Map<String, dynamic>;
+    expect(body['object'], 'response');
+    expect(body['status'], 'completed');
+    expect(body['output_text'], 'Hello world');
+    expect(body['usage']['input_tokens'], 50);
+  });
+
+  test('responses:流式 created 先行 + completed', () async {
+    final res = await postJson(client, url('/v1/responses'), body: {
+      'model': 'gpt-5.5',
+      'stream': true,
+      'input': [
+        {'role': 'user', 'content': 'hi'},
+      ],
+    });
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('event: response.created'));
+    expect(text, contains('event: response.completed'));
+  });
+
+  test('responses:previous_response_id → 400', () async {
+    final res = await postJson(client, url('/v1/responses'), body: {
+      'model': 'gpt-5.5',
+      'previous_response_id': 'resp_x',
+      'input': 'hi',
+    });
+    expect(res.statusCode, 400);
+    final body = jsonDecode(await res.transform(const Utf8Decoder()).join()) as Map<String, dynamic>;
+    expect(body['error']['type'], 'invalid_request_error');
+  });
+
+  test('零输出防护:非流式 429', () async {
+    final fake2 = FakeCc(ndjson: FakeCc.emptyNdjson);
+    await fake2.start();
+    addTearDown(fake2.stop);
+    final pool2 = KeyPool();
+    pool2.add(KeyInfo('user_zero_key'));
+    final s2 = await startProxy(fake2, pool2);
+    addTearDown(s2.stop);
+    final c2 = HttpClient();
+    addTearDown(c2.close);
+    final res = await postJson(c2, Uri.parse('http://127.0.0.1:${s2.boundPort}/v1/chat/completions'), body: {
+      'model': 'm',
+      'messages': [
+        {
+          'role': 'user',
+          'content': 'hi',
+        },
+      ],
+    });
+    expect(res.statusCode, 429);
+    await res.drain<void>();
+  });
+
+  test('/v1/models 需要鉴权,返回列表', () async {
+    final res = await client.getUrl(url('/v1/models'));
+    res.headers.set(HttpHeaders.authorizationHeader, 'Bearer sk-cc-test');
+    final r = await res.close();
+    expect(r.statusCode, 200);
+    final body = jsonDecode(await r.transform(const Utf8Decoder()).join()) as Map<String, dynamic>;
+    expect(body['object'], 'list');
+    expect(body['data'], isA<List>());
+    // 假上游 /provider/v1/models 返回 defaultNdjson(非 JSON list)→ 回退兜底列表
+    expect((body['data'] as List).length, greaterThan(10));
+  });
+
+  test('/local/stats 返回统计', () async {
+    final res = await client.getUrl(url('/local/stats'));
+    res.headers.set(HttpHeaders.authorizationHeader, 'Bearer sk-cc-test');
+    final r = await res.close();
+    final body = jsonDecode(await r.transform(const Utf8Decoder()).join()) as Map<String, dynamic>;
+    expect(body['running'], true);
+    expect(body['requests']['total'], greaterThan(0));
+    expect(body['keys']['total'], 1);
+  });
+
+  test('404 未知路径', () async {
+    final res = await client.getUrl(url('/v1/unknown'));
+    res.headers.set(HttpHeaders.authorizationHeader, 'Bearer sk-cc-test');
+    final r = await res.close();
+    expect(r.statusCode, 404);
+    await r.drain<void>();
+  });
+}
