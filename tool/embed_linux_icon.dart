@@ -57,7 +57,7 @@ String _toCArray(List<int> bytes) {
     final end = (i + 16 < bytes.length) ? i + 16 : bytes.length;
     final row = List<String>.generate(
         end - i, (k) => '0x${bytes[i + k].toRadixString(16).padLeft(2, '0')}');
-    out.writeln('  ${row.join(', ')}');
+    out.writeln('  ${row.join(', ')},');
   }
   out.writeln('};');
   return out.toString();

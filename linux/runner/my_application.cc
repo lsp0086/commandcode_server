@@ -6,6 +6,9 @@
 #endif
 
 #include "flutter/generated_plugin_registrant.h"
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <gio/gio.h>
+#include "resources/app_icon.h"
 
 struct _MyApplication {
   GtkApplication parent_instance;
@@ -53,6 +56,20 @@ static void my_application_activate(GApplication* application) {
   }
 
   gtk_window_set_default_size(window, 1280, 720);
+  // [app-icon:begin] 由 tool/embed_linux_icon.dart 自动生成,请勿手工修改。
+  {
+    GInputStream* icon_stream = g_memory_input_stream_new_from_data(
+        app_icon_png, sizeof(app_icon_png), nullptr);
+    GdkPixbuf* icon = gdk_pixbuf_new_from_stream(icon_stream, nullptr, nullptr);
+    if (icon != nullptr) {
+      gtk_window_set_icon(window, icon);
+      g_object_unref(icon);
+    } else {
+      g_warning("commandcode_server: failed to load app icon");
+    }
+    g_object_unref(icon_stream);
+  }
+  // [app-icon:end]
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(
