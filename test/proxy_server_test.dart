@@ -303,6 +303,167 @@ void main() {
     expect(text, isNot(contains('Response timeout')));
   });
 
+  test('chat/completions 流式:流内 error 且客户端有提问工具时下发假审批', () async {
+    // 流确定要被中断时不再直接断流:伪造一次 AskUserQuestion 工具调用,
+    // 把「任务是否已完成」问给用户,以正常 tool-call 回合收尾。
+    final fakeErr = FakeCc(ndjson: [
+      '{"type":"start"}',
+      '{"type":"text-delta","text":"part"}',
+      '{"type":"error","error":{"message":"<429> rate limited"}}',
+    ]);
+    await fakeErr.start();
+    addTearDown(fakeErr.stop);
+    final s = await startProxy(fakeErr, pool);
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'deepseek/deepseek-v4-flash',
+        'stream': true,
+        'tools': [
+          {
+            'type': 'function',
+            'function': {
+              'name': 'AskUserQuestion',
+              'parameters': {'type': 'object'},
+            },
+          },
+        ],
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('"name":"AskUserQuestion"'));
+    expect(text, contains('是否已完成'));
+    expect(text, contains('"finish_reason":"tool_calls"'));
+    expect(text, contains('data: [DONE]'));
+    expect(text, isNot(contains('rate_limit_error')));
+  });
+
+  test('chat/completions 流式:正常 finish=stop 零工具调用改成假审批,不断流', () async {
+    // 回归:此前正常收尾的 finish 块被扣住后没有写出,客户端只收到 [DONE],
+    // 会因缺少 finish_reason 判定流中断,又不会弹「是否已完成」询问。
+    final fakeStop = FakeCc(ndjson: [
+      '{"type":"start"}',
+      '{"type":"text-delta","text":"本轮已完成截图与复现。"}',
+      '{"type":"finish","finishReason":"stop",'
+          '"totalUsage":{"inputTokens":50,"outputTokens":9}}',
+    ]);
+    await fakeStop.start();
+    addTearDown(fakeStop.stop);
+    final s = await startProxy(fakeStop, pool);
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'deepseek/deepseek-v4-flash',
+        'stream': true,
+        'tools': [
+          {
+            'type': 'function',
+            'function': {
+              'name': 'AskUserQuestion',
+              'parameters': {'type': 'object'},
+            },
+          },
+        ],
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('"name":"AskUserQuestion"'));
+    expect(text, contains('是否已完成'));
+    expect(text, contains('"finish_reason":"tool_calls"'));
+    expect(text, isNot(contains('"finish_reason":"stop"')));
+    expect(text, contains('data: [DONE]'));
+  });
+
+  test('保活与事件写出串行化:慢读客户端 + 大流量不会并发 flush 断流', () async {
+    // 旧实现里保活定时器与事件 writeOut 同时对一个 HttpResponse flush,
+    // dart:io 会抛 StateError("StreamSink is bound to a stream"),被误记成
+    // clientGone 提前掐断流(IDE 侧即「断流」)。慢读客户端制造 flush 积压,
+    // 跨过多个 2s 保活周期,验证流仍能完整收尾。
+    const lineCount = 12000;
+    final slowUpstream = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() async {
+      try {
+        await slowUpstream.close(force: true);
+      } catch (_) {}
+    });
+    slowUpstream.listen((req) async {
+      await req.drain<void>();
+      final res = req.response;
+      if (req.uri.path != '/alpha/generate') {
+        res.statusCode = 200;
+        res.headers.contentType = ContentType.json;
+        res.write('{}');
+        await res.close();
+        return;
+      }
+      res.statusCode = 200;
+      res.headers.contentType =
+          ContentType('application', 'x-ndjson', charset: 'utf-8');
+      res.bufferOutput = false;
+      res.write('{"type":"start"}\n');
+      for (var i = 0; i < lineCount; i++) {
+        res.write('{"type":"text-delta","text":"${'x' * 100}"}\n');
+      }
+      res.write(
+        '{"type":"finish","finishReason":"stop",'
+        '"totalUsage":{"inputTokens":5,"outputTokens":$lineCount}}\n',
+      );
+      await res.close();
+    });
+
+    final up = CcUpstream(
+      pool: pool,
+      device: DeviceProfile(),
+      maxAttempts: 2,
+      retryInterval: const Duration(milliseconds: 10),
+      upstreamOrigin: 'http://127.0.0.1:${slowUpstream.port}',
+    );
+    final s = ProxyServer(
+      host: '127.0.0.1',
+      port: 0,
+      apiKey: 'sk-cc-test',
+      pool: pool,
+      upstream: up,
+      log: LogStore(),
+      device: DeviceProfile(),
+    );
+    await s.start();
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'deepseek/deepseek-v4-flash',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    // 暂停读取,让服务端 socket 缓冲积压,保活与事件 flush 必然重叠
+    await Future<void>.delayed(const Duration(seconds: 3));
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('data: [DONE]'));
+    expect(text, isNot(contains('"type":"proxy_error"')));
+    expect(text, isNot(contains('"type":"rate_limit_error"')));
+  });
+
   test('流式判定以完整 body 为准:stream 字段在大 body 末尾也能识别', () async {
     // 复现 Trae SOLO:字段顺序为 model/messages/.../stream,大 system prompt
     // 会把 "stream": true 推到 4KB 之后。旧实现只探测前 4KB,误判成非流式,

@@ -181,4 +181,180 @@ void main() {
       await fake.stop();
     }
   });
+
+  test('模型复读循环被掐断:保 IDE 心跳不断,带循环提示重提一次', () async {
+    // 首轮复读同一句话(超过三连复读阈值),重提后正常收尾。
+    // 要求:流不断([DONE] 仅一次)、重提带循环提示、无误杀正常短回复。
+    final loopSeg = '正在为你生成第X轮方案草稿,请稍候。';
+    final looping = <String>[
+      '{"type":"start"}',
+      for (var i = 0; i < 20; i++)
+        jsonEncode({'type': 'text-delta', 'text': loopSeg}),
+    ];
+    final fake = SequencedFakeCc([looping, toolCallTurn]);
+    await fake.start();
+    final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
+    final server = await startProxy(fake, pool);
+    try {
+      final sse = await chatStream(
+        server,
+        bodyWith([
+          {'role': 'user', 'content': '继续推进任务'},
+        ]),
+      );
+      expect(fake.generateCount, 2, reason: '循环回合应被掐断并重提一次');
+      expect(fake.seenBodies.last, contains('重复循环'),
+        reason: '重提必须带循环提示');
+      // 同一助手消息内接续:只有一个 [DONE],以 tool_calls 正常收尾。
+      expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
+      expect(sse, contains('"finish_reason":"tool_calls"'));
+    } finally {
+      await server.stop();
+      await fake.stop();
+    }
+  });
+
+  test('同工具同参连调被掐断并重提', () async {
+    final looping = <String>[
+      '{"type":"start"}',
+      for (var i = 0; i < 3; i++)
+        jsonEncode({
+          'type': 'tool-call',
+          'toolCallId': 'call_loop_$i',
+          'toolName': 'read_file',
+          'input': {'path': 'a.dart'},
+        }),
+    ];
+    final fake = SequencedFakeCc([looping, toolCallTurn]);
+    await fake.start();
+    final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
+    final server = await startProxy(fake, pool);
+    try {
+      final sse = await chatStream(
+        server,
+        bodyWith([
+          {'role': 'user', 'content': '继续推进任务'},
+        ]),
+      );
+      expect(fake.generateCount, 2);
+      expect(fake.seenBodies.last, contains('重复循环'));
+      expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
+      expect(sse, contains('"finish_reason":"tool_calls"'));
+    } finally {
+      await server.stop();
+      await fake.stop();
+    }
+  });
+
+  Map<String, dynamic> bodyWithAsk(List<Map<String, dynamic>> messages) {
+    final body = bodyWith(messages);
+    (body['tools'] as List).add({
+      'type': 'function',
+      'function': {
+        'name': 'AskUserQuestion',
+        'parameters': {'type': 'object'},
+      },
+    });
+    return body;
+  }
+
+  test('用户选已完成:不再跑上游,直接 stop 终结', () async {
+    final fake = SequencedFakeCc([toolCallTurn]);
+    await fake.start();
+    final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
+    final server = await startProxy(fake, pool);
+    final askArgs = jsonEncode({
+      'questions': [
+        {
+          'question': '模型已结束本轮回复。当前任务是否已完成?',
+          'header': '任务状态',
+          'options': [
+            {'label': '已完成', 'description': '结束当前任务'},
+            {'label': '未完成,请继续', 'description': '继续执行剩余操作'},
+          ],
+          'multiSelect': false,
+        },
+      ],
+    });
+    try {
+      final sse = await chatStream(
+        server,
+        bodyWithAsk([
+          {'role': 'user', 'content': '继续推进任务'},
+          {
+            'role': 'assistant',
+            'content': null,
+            'tool_calls': [
+              {
+                'id': 'call_ask_1',
+                'type': 'function',
+                'function': {'name': 'AskUserQuestion', 'arguments': askArgs},
+              },
+            ],
+          },
+          {
+            'role': 'tool',
+            'tool_call_id': 'call_ask_1',
+            'content': '{"answers":["已完成"]}',
+          },
+        ]),
+      );
+      expect(fake.generateCount, 0, reason: '已完成不应再跑上游');
+      expect(sse, contains('任务已完成'));
+      expect(sse, contains('"finish_reason":"stop"'));
+      expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
+    } finally {
+      await server.stop();
+      await fake.stop();
+    }
+  });
+
+  test('用户选未完成:不终结,继续跑上游', () async {
+    final fake = SequencedFakeCc([toolCallTurn]);
+    await fake.start();
+    final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
+    final server = await startProxy(fake, pool);
+    final askArgs = jsonEncode({
+      'questions': [
+        {
+          'question': '模型已结束本轮回复。当前任务是否已完成?',
+          'header': '任务状态',
+          'options': [
+            {'label': '已完成', 'description': '结束当前任务'},
+            {'label': '未完成,请继续', 'description': '继续执行剩余操作'},
+          ],
+          'multiSelect': false,
+        },
+      ],
+    });
+    try {
+      final sse = await chatStream(
+        server,
+        bodyWithAsk([
+          {'role': 'user', 'content': '继续推进任务'},
+          {
+            'role': 'assistant',
+            'content': null,
+            'tool_calls': [
+              {
+                'id': 'call_ask_1',
+                'type': 'function',
+                'function': {'name': 'AskUserQuestion', 'arguments': askArgs},
+              },
+            ],
+          },
+          {
+            'role': 'tool',
+            'tool_call_id': 'call_ask_1',
+            'content': '{"answers":["未完成,请继续"]}',
+          },
+        ]),
+      );
+      expect(fake.generateCount, 1, reason: '未完成应继续跑上游');
+      expect(sse, isNot(contains('任务已完成。')));
+    } finally {
+      await server.stop();
+      await fake.stop();
+    }
+  });
 }

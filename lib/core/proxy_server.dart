@@ -54,6 +54,41 @@ class RequestGate {
   }
 }
 
+/// 串行化同一个 SSE 响应的 write + flush。
+///
+/// dart:io 的 HttpResponse.flush() 内部用 _isBound 防重入:并发调用会同步抛
+/// StateError("StreamSink is bound to a stream")。保活定时器和事件写出都往
+/// 同一个响应上写,不串行化就会互相打断——writeOut 把这类错误当成客户端断开
+/// (clientGone),提前掐断流,IDE 侧表现为「断流」。
+class SerializedSseWriter {
+  SerializedSseWriter(this._res);
+
+  final HttpResponse _res;
+  Future<void> _chain = Future<void>.value();
+
+  /// 已确认连接不可用(写失败)。
+  bool clientGone = false;
+  String? writeError;
+
+  /// 写入一段 SSE 文本;返回 false 表示连接已不可用。
+  Future<bool> write(String text) {
+    final task = _chain.then((_) async {
+      if (clientGone) return false;
+      try {
+        _res.write(text);
+        await _res.flush();
+        return true;
+      } catch (e) {
+        clientGone = true;
+        writeError ??= '$e';
+        return false;
+      }
+    });
+    _chain = task.then<void>((_) {});
+    return task;
+  }
+}
+
 /// 本地代理服务:对外固定地址 + 固定 API Key,对内轮换 Command Code Key 重试。
 /// 对外开放 OpenAI Chat Completions / Anthropic Messages / OpenAI Responses
 /// 三个端点(协议转换完整复刻 commandcode-proxy 的 Node 版)。
@@ -491,20 +526,23 @@ class ProxyServer {
     await res.flush();
   }
 
-  Timer? _startKeepalive(HttpResponse res, String comment, {void Function()? onTick}) {
+  Timer? _startKeepalive(
+    Future<bool> Function(String) write,
+    String comment, {
+    void Function()? onTick,
+  }) {
     // 2s 一次:部分客户端(如 Trae 自定义模型)按「最近一次收到数据」计
     // 首字/读空闲超时,5s 的间隔会先撞上它的 ~3s 阈值而表现为断流。
-    return Timer.periodic(const Duration(seconds: 2), (t) {
-      try {
-        keepaliveSent++;
-        res.write(comment);
-        res.flush().catchError((_) {
-          t.cancel();
-        });
-        onTick?.call();
-      } catch (_) {
+    // 保活必须走和事件相同的串行写队列,否则并发 flush 会抛
+    // StateError("StreamSink is bound to a stream") 把流打断。
+    return Timer.periodic(const Duration(seconds: 2), (t) async {
+      keepaliveSent++;
+      final ok = await write(comment);
+      if (!ok) {
         t.cancel();
+        return;
       }
+      onTick?.call();
     });
   }
 
@@ -539,6 +577,100 @@ class ProxyServer {
   }
 
   // ── POST /v1/chat/completions ────────────────────
+
+  /// 用户在假审批里选「已完成」后的下一轮:历史里出现过我们的假审批提问
+  /// (任务状态 / 是否已完成),且最后一条 tool 消息内容含「已完成」。
+  /// 「未完成,请继续」里也含「完成」二字,必须排除,避免把继续当成结束。
+  static bool _isTaskDoneReply(Map<String, dynamic> openaiReq, String? askTool) {
+    if (askTool == null || askTool.isEmpty) return false;
+    final messages = openaiReq['messages'];
+    if (messages is! List || messages.isEmpty) return false;
+    var sawAsk = false;
+    for (final m in messages) {
+      if (m is! Map) continue;
+      if (m['role'] == 'assistant' && m['tool_calls'] is List) {
+        for (final tc in m['tool_calls'] as List) {
+          if (tc is! Map) continue;
+          final fn = tc['function'];
+          final name = fn is Map ? (fn['name'] ?? '').toString() : '';
+          final args = fn is Map ? (fn['arguments'] ?? '').toString() : '';
+          if (name == askTool &&
+              (args.contains('任务状态') || args.contains('是否已完成'))) {
+            sawAsk = true;
+            break;
+          }
+        }
+      }
+      if (sawAsk) break;
+    }
+    if (!sawAsk) return false;
+    final last = messages.last;
+    if (last is! Map || last['role'] != 'tool') return false;
+    final content = (last['content'] ?? '').toString();
+    if (content.contains('未完成')) return false;
+    return content.contains('已完成');
+  }
+
+  /// 「已完成」终结(流式):直接给 IDE 一个 stop 收尾,不跑上游。
+  Future<void> _emitTaskDoneStream(
+    HttpResponse res,
+    String model,
+    String completionId,
+    int created,
+  ) async {
+    streamRequests++;
+    final writer = SerializedSseWriter(res);
+    try {
+      await _beginSse(res);
+      await writer.write(OpenAiSseTranslator.makeChunk(
+        completionId,
+        created,
+        model,
+        {'role': 'assistant', 'content': '任务已完成。'},
+        null,
+        null,
+      ));
+      await writer.write(OpenAiSseTranslator.makeChunk(
+        completionId,
+        created,
+        model,
+        {},
+        'stop',
+        null,
+      ));
+      await writer.write('data: [DONE]\n\n');
+    } finally {
+      await _closeQuietly(res);
+    }
+  }
+
+  /// 「已完成」终结(非流式):直接回 stop,不跑上游。
+  Future<void> _emitTaskDoneJson(
+    HttpResponse res,
+    String model,
+    String completionId,
+    int created,
+  ) async {
+    await _json(res, 200, {
+      'id': completionId,
+      'object': 'chat.completion',
+      'created': created,
+      'model': model,
+      'choices': [
+        {
+          'index': 0,
+          'message': {'role': 'assistant', 'content': '任务已完成。'},
+          'finish_reason': 'stop',
+        },
+      ],
+      'usage': {
+        'prompt_tokens': 0,
+        'completion_tokens': 0,
+        'total_tokens': 0,
+        'prompt_tokens_details': {'cached_tokens': 0},
+      },
+    });
+  }
 
   Future<void> _handleChat(HttpRequest req, HttpResponse res) async {
     final bytes = await _readBodyChecked(req, sendErr: (s, t, m, r) async {
@@ -591,6 +723,41 @@ class ProxyServer {
     final toolCount = openaiReq['tools'] is List
         ? (openaiReq['tools'] as List).length
         : 0;
+    // 中断兜底用:找到客户端的「提问」工具(如 Trae 的 AskUserQuestion),
+    // 流确实要断时可以伪造一次工具调用,把「任务是否已完成」问给用户。
+    String? askTool;
+    final rawTools = openaiReq['tools'];
+    if (rawTools is List) {
+      for (final t in rawTools) {
+        if (t is! Map) continue;
+        final fn = t['function'];
+        if (fn is! Map) continue;
+        final name = fn['name']?.toString() ?? '';
+        final lower = name.toLowerCase();
+        if (lower == 'askuserquestion' ||
+            lower.contains('ask_user') ||
+            lower == 'askuser') {
+          askTool = name;
+          break;
+        }
+      }
+    }
+    // 用户在假审批里选「已完成」:IDE 下一轮会把 tool 结果回传回来。
+    // 此时不再跑上游,直接给一个 stop 终结,让 IDE 侧任务正常结束;
+    // 否则代理这边断了、IDE 还在等上游,两边对不上。
+    // 识别口径:历史里出现过我们的假审批提问(任务是否已完成),
+    // 且最后一条 tool 消息内容含「已完成」。
+    final taskDoneByUser = _isTaskDoneReply(openaiReq, askTool);
+    if (taskDoneByUser) {
+      log.info('[DEBUG] chat id=$completionId 用户已确认任务完成,直接终结');
+      if (isStream) {
+        await _emitTaskDoneStream(res, model, completionId, created);
+      } else {
+        await _emitTaskDoneJson(res, model, completionId, created);
+      }
+      successRequests++;
+      return;
+    }
     log.info('[DEBUG] chat id=$completionId 收到 model=$model '
         '${rewrite.alias != null ? 'alias=${rewrite.alias} ' : ''}'
         'stream=$isStream messages=$msgCount tools=$toolCount '
@@ -652,6 +819,38 @@ class ProxyServer {
       };
     }
 
+    // 循环打断重提:流式下恒准备一次。模型陷入复读 / 同工具连调时,
+    // _chatStream 会在心跳不断的情况下掐掉当前上游,用这段提示重问一次。
+    Future<UpstreamResult?> Function(String detail, String excerpt)? loopRetry;
+    if (isStream && messages is List) {
+      loopRetry = (detail, excerpt) async {
+        final retryReq = Map<String, dynamic>.from(openaiReq);
+        final safeExcerpt =
+            excerpt.length > 300 ? excerpt.substring(excerpt.length - 300) : excerpt;
+        retryReq['messages'] = List<dynamic>.from(messages)
+          ..add({
+            'role': 'user',
+            'content': '检测到你刚才的回复陷入了重复循环($detail),'
+                '重复片段摘录如下:\n$safeExcerpt\n'
+                '请立即停止重复:不要复述已输出内容,换一种方式直接继续完成任务,'
+                '需要调工具就直接调工具。',
+          });
+        final retryCc = buildCcRequest(
+          retryReq,
+          device: device,
+          cliMode: cliMode,
+          emptySystemPlaceholder: emptySystemPlaceholder,
+        );
+        final retry = await upstream.forwardGenerate(
+          ccBody: retryCc,
+          sessionId: sessionId,
+          incomingHeaders: headers,
+        );
+        if (retry.attempts > 1) retriedRequests++;
+        return retry;
+      };
+    }
+
     if (isStream) {
       await _chatStream(
         res,
@@ -660,6 +859,8 @@ class ProxyServer {
         completionId,
         created,
         continueGenerate: continueGenerate,
+        loopRetry: loopRetry,
+        askTool: askTool,
       );
     } else {
       await _chatNonStream(res, result, model, completionId, created);
@@ -673,30 +874,112 @@ class ProxyServer {
     String completionId,
     int created, {
     Future<UpstreamResult?> Function()? continueGenerate,
+    Future<UpstreamResult?> Function(String detail, String excerpt)? loopRetry,
+    String? askTool,
   }) async {
     streamRequests++;
-    final translator = OpenAiSseTranslator(model, completionId, created);
+    var translator = OpenAiSseTranslator(model, completionId, created);
     final startedAt = DateTime.now();
     final typeHistogram = <String, int>{};
     var lineCount = 0;
     var keepalives = 0;
     String? firstType;
     int? firstMs;
-    String? writeError;
     var endReason = 'unknown';
-    var clientGone = false;
+    final writer = SerializedSseWriter(res);
     Timer? keepalive;
+    // 被扣住的 finish=stop 块(见 pumpLines 回调),用于改写成假审批。
+    List<String>? heldFinishEvents;
 
     Future<void> writeOut(String s) async {
-      if (clientGone) return;
-      try {
-        res.write(s);
-        await res.flush();
-      } catch (e) {
-        clientGone = true;
-        writeError ??= '$e';
-      }
+      await writer.write(s);
     }
+
+    // 流确实要被中断时,不再直接断流:客户端声明了提问工具就伪造一次
+    // AskUserQuestion 工具调用,把「任务是否已完成」问给用户,让这一回合
+    // 以正常的 tool-call 收尾——用户回答后还能继续对话。
+    Future<bool> emitAsk({
+      required String question,
+      required List<String> tailEvents,
+      required String logText,
+    }) async {
+      if (askTool == null) return false;
+      final args = {
+        'questions': [
+          {
+            'question': question,
+            'header': '任务状态',
+            'options': [
+              {'label': '已完成', 'description': '结束当前任务'},
+              {'label': '未完成,请继续', 'description': '继续执行剩余操作'},
+            ],
+            'multiSelect': false,
+          },
+        ],
+      };
+      final id = 'call_${DateTime.now().millisecondsSinceEpoch}_ask';
+      await writeOut(
+        OpenAiSseTranslator.makeChunk(
+          completionId,
+          created,
+          model,
+          {
+            'role': 'assistant',
+            'content': null,
+            'tool_calls': [
+              {
+                'index': translator.toolCallCount,
+                'id': id,
+                'type': 'function',
+                'function': {'name': askTool, 'arguments': jsonEncode(args)},
+              },
+            ],
+          },
+          null,
+          null,
+        ),
+      );
+      if (!writer.clientGone) {
+        // 正常结束被改写成 tool-call 回合:保留原 finish 块里的 usage,
+        // 只把 finish_reason 从 stop 换成 tool_calls。
+        if (tailEvents.isEmpty) {
+          await writeOut(
+            OpenAiSseTranslator.makeChunk(
+              completionId,
+              created,
+              model,
+              {},
+              'tool_calls',
+              null,
+            ),
+          );
+        } else {
+          await writeOut(
+            tailEvents.join().replaceAll(
+              '"finish_reason":"stop"',
+              '"finish_reason":"tool_calls"',
+            ),
+          );
+        }
+        await writeOut(translator.doneEvent);
+      }
+      log.warn('$logText,已下发 $askTool 假审批询问任务是否完成');
+      return !writer.clientGone;
+    }
+
+    Future<bool> emitInterruptAsk(String reason) => emitAsk(
+      question: '模型连接中断($reason)。当前任务是否已完成?',
+      tailEvents: const [],
+      logText: '流中断($reason)',
+    );
+
+    // 模型正常收尾(finish=stop、无工具调用)时,不直接让 IDE 结束任务,
+    // 而是转成一次「是否已完成」的确认,避免模型提前判定任务完成。
+    Future<bool> emitFinishAsk(List<String> finishEvents) => emitAsk(
+      question: '模型已结束本轮回复。当前任务是否已完成?',
+      tailEvents: finishEvents,
+      logText: '模型结束回复',
+    );
 
     try {
       // 上游已 200:立即建立 SSE 并先发一条保活注释行。
@@ -715,15 +998,20 @@ class ProxyServer {
         null,
       ));
       await writeOut(': keepalive\n\n');
-      keepalive = _startKeepalive(res, ': keepalive\n\n', onTick: () => keepalives++);
+      keepalive = _startKeepalive(
+        writer.write,
+        ': keepalive\n\n',
+        onTick: () => keepalives++,
+      );
 
-      await pumpLines(
-        result.response!,
-        (line) async {
+      // 首轮 pump 回调:translator 在尾部三连复读 / 同工具连调时抛 LoopBreak,
+      // 由外层 on LoopBreak 接住后掐流重提(回调内不吞异常)。
+      Future<void> Function(String) makeOnLine(OpenAiSseTranslator t) {
+        return (line) async {
           if (line.trim().isEmpty) return;
           lineCount++;
-          final events = translator.parseLine(line);
-          final type = translator.lastCcEvent;
+          final events = t.parseLine(line);
+          final type = t.lastCcEvent;
           if (type.isNotEmpty) {
             typeHistogram[type] = (typeHistogram[type] ?? 0) + 1;
             if (firstType == null) {
@@ -732,16 +1020,104 @@ class ProxyServer {
             }
           }
           if (events == null || events.isEmpty) return;
+          // finish=stop 且零 tool-call:模型在说「本轮结束了」。该 finish 块
+          // 先扣住不写,等续跑决策后决定是原样收尾还是改成假审批。
+          if (askTool != null &&
+              line.contains('"type":"finish"') &&
+              t.finishedWithStop &&
+              t.toolCallCount == 0) {
+            heldFinishEvents = events;
+            return;
+          }
           await writeOut(events.join());
-        },
-        idle: streamIdleTimeout,
-        hardIdle: effectiveStreamHardIdleTimeout,
-        onIdle: (quiet) => log.info(
-          '上游静默 ${quiet.inSeconds}s,继续保活等待 '
-          '(/v1/chat/completions,联网搜索/长思考属正常)',
-        ),
-      );
-      if (clientGone) {
+        };
+      }
+
+      // 循环打断:translator 抛 LoopBreak 说明模型已在复读 / 连调同一工具。
+      // IDE 侧 SSE 保持打开(保活定时器继续打点),掐掉当前上游后带上循环提示
+      // 重问一次,把纠正后的输出接在同一个助手消息里,最多重提一次。
+      try {
+        await pumpLines(
+          result.response!,
+          makeOnLine(translator),
+          idle: streamIdleTimeout,
+          hardIdle: effectiveStreamHardIdleTimeout,
+          onIdle: (quiet) => log.info(
+            '上游静默 ${quiet.inSeconds}s,继续保活等待 '
+            '(/v1/chat/completions,联网搜索/长思考属正常)',
+          ),
+        );
+      } on LoopBreak catch (lb) {
+        final excerpt = translator.loopExcerpt;
+        log.warn('检测到模型循环(${lb.detail}),掐断上游并带循环提示重问一次');
+        // 后台排空旧上游残余,不阻塞重提;失败即弃(连接回收由 GC 兜底)。
+        unawaited(Future(() async {
+          try {
+            await result.response!.drain<void>();
+          } catch (_) {}
+        }));
+        heldFinishEvents = null;
+        UpstreamResult? retry;
+        try {
+          retry = await loopRetry?.call(lb.detail, excerpt);
+        } catch (e) {
+          log.warn('循环重提请求失败: $e');
+        }
+        if (retry == null || !retry.ok || retry.response == null) {
+          log.warn('循环重提上游返回 ${retry?.status},按中断收尾');
+          if (await emitInterruptAsk('模型陷入重复循环')) {
+            failedRequests++;
+            endReason = 'interrupt-ask(loop-retry-failed)';
+            return;
+          }
+          await writeOut('data: ${jsonEncode({
+            'error': {'message': 'Model stuck in a loop', 'type': 'proxy_error'},
+          })}\n\n');
+          failedRequests++;
+          endReason = 'loop-retry-failed';
+          return;
+        }
+        final cont = OpenAiSseTranslator(model, completionId, created);
+        try {
+          await pumpLines(
+            retry.response!,
+            makeOnLine(cont),
+            idle: streamIdleTimeout,
+            hardIdle: effectiveStreamHardIdleTimeout,
+            onIdle: (quiet) => log.info(
+              '循环重提上游静默 ${quiet.inSeconds}s,继续保活等待 (/v1/chat/completions)',
+            ),
+          );
+        } on LoopBreak catch (lb2) {
+          // 重提后仍然循环:不再重试,按中断收尾,避免无限套娃。
+          log.warn('重提后仍然循环(${lb2.detail}),按中断收尾');
+          final retryResp = retry.response;
+          unawaited(Future(() async {
+            try {
+              await retryResp!.drain<void>();
+            } catch (_) {}
+          }));
+          if (await emitInterruptAsk('模型陷入重复循环')) {
+            failedRequests++;
+            endReason = 'interrupt-ask(loop-again)';
+            return;
+          }
+          await writeOut('data: ${jsonEncode({
+            'error': {'message': 'Model stuck in a loop', 'type': 'proxy_error'},
+          })}\n\n');
+          failedRequests++;
+          endReason = 'loop-again';
+          return;
+        }
+        if (writer.clientGone) {
+          endReason = 'loop-retried-client-gone';
+          return;
+        }
+        // 重提成功:后续统一收尾逻辑改按新回合的 translator 判定。
+        translator = cont;
+        log.warn('循环重提成功,已接续输出');
+      }
+      if (writer.clientGone) {
         endReason = 'client-gone';
         return;
       }
@@ -752,6 +1128,11 @@ class ProxyServer {
       if (upstreamErr != null) {
         log.warn('上游流内错误 /v1/chat/completions: ${upstreamErr['body']}');
         final body = upstreamErr['body'];
+        if (await emitInterruptAsk('上游响应中断')) {
+          failedRequests++;
+          endReason = 'interrupt-ask(upstream-error)';
+          return;
+        }
         await writeOut('data: ${jsonEncode({
           'error': body is Map && body['error'] is Map
               ? body['error']
@@ -767,6 +1148,11 @@ class ProxyServer {
       final incomplete = translator.incompleteDetail();
       if (incomplete != null) {
         log.warn('上游流未正常完成 /v1/chat/completions: $incomplete');
+        if (await emitInterruptAsk('上游响应未正常结束')) {
+          failedRequests++;
+          endReason = 'interrupt-ask(incomplete: $incomplete)';
+          return;
+        }
         await writeOut('data: ${jsonEncode({
           'error': {
             'message': incompleteUpstreamError(incomplete).body['error']['message'],
@@ -780,6 +1166,11 @@ class ProxyServer {
         return;
       }
       if (!translator.hasOutput) {
+        if (await emitInterruptAsk('上游无任何输出')) {
+          failedRequests++;
+          endReason = 'interrupt-ask(empty-upstream)';
+          return;
+        }
         const msg = 'Empty response from upstream (zero output tokens)';
         await writeOut('data: ${jsonEncode({
           'error': {'message': msg, 'type': 'rate_limit_error'},
@@ -807,12 +1198,22 @@ class ProxyServer {
         }
         if (retry != null && retry.ok && retry.response != null) {
           final cont = OpenAiSseTranslator(model, completionId, created);
+          // 续跑回合同样可能只叙述、零 tool-call 就 finish=stop,
+          // 同样扣住 finish 块,稍后改写为假审批。
+          List<String>? contHeldFinish;
           await pumpLines(
             retry.response!,
             (line) async {
               if (line.trim().isEmpty) return;
               final events = cont.parseLine(line);
               if (events == null || events.isEmpty) return;
+              if (askTool != null &&
+                  line.contains('"type":"finish"') &&
+                  cont.finishedWithStop &&
+                  cont.toolCallCount == 0) {
+                contHeldFinish = events;
+                return;
+              }
               await writeOut(events.join());
             },
             idle: streamIdleTimeout,
@@ -821,13 +1222,23 @@ class ProxyServer {
               '续跑上游静默 ${quiet.inSeconds}s,继续保活等待 (/v1/chat/completions)',
             ),
           );
-          if (clientGone) {
+          if (writer.clientGone) {
             endReason = 'continued-client-gone';
             return;
           }
           if (cont.upstreamError == null &&
               cont.incompleteDetail() == null &&
               cont.hasOutput) {
+            final contHeld = contHeldFinish;
+            if (contHeld != null) {
+              if (await emitFinishAsk(contHeld)) {
+                successRequests++;
+                endReason = 'finish-ask(continued)';
+              } else {
+                endReason = 'finish-ask-client-gone(continued)';
+              }
+              return;
+            }
             await writeOut(cont.doneEvent);
             successRequests++;
             endReason = 'success(continued)';
@@ -839,11 +1250,29 @@ class ProxyServer {
           log.warn('续跑上游返回 ${retry.status},按原始回合收尾');
         }
       }
+      // 之前扣住的 finish 块没有随续跑写出(普通提问回合或续跑失败):
+      // 不能只写 [DONE] 了事——客户端会因缺少 finish_reason 判定流中断,
+      // 且用户看不到任何收尾询问。这里改写为一次「任务是否已完成」的假审批。
+      final held = heldFinishEvents;
+      if (held != null) {
+        if (await emitFinishAsk(held)) {
+          successRequests++;
+          endReason = 'finish-ask';
+        } else {
+          endReason = 'finish-ask-client-gone';
+        }
+        return;
+      }
       await writeOut(translator.doneEvent);
       successRequests++;
       endReason = 'success';
     } on TimeoutException catch (_) {
       log.warn('上游流连续静默超过硬上限 /v1/chat/completions');
+      if (await emitInterruptAsk('上游长时间无响应')) {
+        failedRequests++;
+        endReason = 'interrupt-ask(hard-idle-timeout)';
+        return;
+      }
       await writeOut('data: ${jsonEncode({
         'error': {
           'message': 'Response timeout - request timed out',
@@ -855,6 +1284,11 @@ class ProxyServer {
       endReason = 'hard-idle-timeout';
     } catch (e) {
       log.error('上游流出错 /v1/chat/completions: $e');
+      if (await emitInterruptAsk('代理转发失败')) {
+        failedRequests++;
+        endReason = 'interrupt-ask(error: $e)';
+        return;
+      }
       await writeOut('data: ${jsonEncode({
         'error': {'message': '$e', 'type': 'proxy_error'},
       })}\n\n');
@@ -868,7 +1302,8 @@ class ProxyServer {
           'first=$firstType(+${firstMs ?? '-'}ms) '
           'finish=${translator.debugFinishReason} '
           'tokens=${translator.inputTokens}/${translator.outputTokens} '
-          'clientGone=$clientGone writeError=${writeError ?? '-'} '
+          'clientGone=${writer.clientGone} '
+          'writeError=${writer.writeError ?? '-'} '
           'keepalives=$keepalives hasOutput=${translator.hasOutput} '
           'text="${translator.textPreview}" '
           'reasoning="${translator.reasoningPreview}" '
@@ -883,8 +1318,7 @@ class ProxyServer {
     String model,
     String completionId,
     int created,
-  ) async {
-    var fullText = '';
+  ) async {    var fullText = '';
     var reasoningContent = '';
     List<Map<String, dynamic>>? toolCalls;
     var finishReason = 'stop';
@@ -1099,17 +1533,11 @@ class ProxyServer {
     streamRequests++;
     final messageId = 'msg_${newUuid().substring(0, 12)}';
     final translator = AnthropicSseTranslator.create(model, messageId);
-    var clientGone = false;
+    final writer = SerializedSseWriter(res);
     Timer? keepalive;
 
     Future<void> writeOut(String s) async {
-      if (clientGone) return;
-      try {
-        res.write(s);
-        await res.flush();
-      } catch (_) {
-        clientGone = true;
-      }
+      await writer.write(s);
     }
 
     try {
@@ -1120,7 +1548,7 @@ class ProxyServer {
       await writeOut(translator.startEvents.join());
       translator.startEvents.clear();
       keepalive = _startKeepalive(
-        res,
+        writer.write,
         'event: ping\ndata: {"type":"ping"}\n\n',
       );
 
@@ -1138,7 +1566,7 @@ class ProxyServer {
           '(/v1/messages,联网搜索/长思考属正常)',
         ),
       );
-      if (clientGone) return;
+      if (writer.clientGone) return;
 
       final upstreamErr = translator.upstreamError;
       if (upstreamErr != null) {
@@ -1410,13 +1838,12 @@ class ProxyServer {
   ) async {
     streamRequests++;
     final translator = ResponsesSseTranslator(model, responseId, created);
+    final writer = SerializedSseWriter(res);
     Timer? keepalive;
 
     Future<void> writeEvents(List<String> events) async {
-      for (final ev in events) {
-        res.write(ev);
-      }
-      await res.flush();
+      if (events.isEmpty) return;
+      await writer.write(events.join());
     }
 
     try {
@@ -1424,7 +1851,7 @@ class ProxyServer {
       // 上游已 200:立刻把 response.created / in_progress 推下去 ——
       // 首字静默期 15~40s,这期间客户端持续有字节,不会被中间层掐掉
       await writeEvents(translator.start());
-      keepalive = _startKeepalive(res, ': keepalive\n\n');
+      keepalive = _startKeepalive(writer.write, ': keepalive\n\n');
 
       await pumpLines(
         result.response!,

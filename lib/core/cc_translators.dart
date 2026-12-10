@@ -4,6 +4,57 @@ import 'cc_convert.dart';
 import 'cc_errors.dart';
 import 'cc_envelope.dart';
 
+/// 模型输出循环中断信号:translator 检测到尾部周期重复 / 同工具连调时抛出,
+/// 调用方捕获后掐断上游、保活重试。
+class LoopBreak implements Exception {
+  LoopBreak(this.detail);
+
+  final String detail;
+
+  @override
+  String toString() => 'LoopBreak($detail)';
+}
+
+/// 文本尾部周期重复检测:对最近窗口做 KMP 最小周期判定。
+/// 窗口整体由同一小块重复 3 次以上铺满即判循环,避免逐 period 扫描的高开销。
+bool hasTripleRepeatWindow(String tail) {
+  const windows = [240, 600, 1200];
+  for (final w in windows) {
+    if (tail.length < w) continue;
+    final seg = tail.substring(tail.length - w);
+    final p = _minPeriod(seg);
+    if (p >= 16 && w >= p * 3 && _isPeriodic(seg, p)) return true;
+  }
+  // 短文本:整体够 3 个周期也算(至少 96 字,避免误杀短回复)。
+  if (tail.length >= 96 && tail.length < 240) {
+    final p = _minPeriod(tail);
+    if (p >= 16 && tail.length >= p * 3 && _isPeriodic(tail, p)) return true;
+  }
+  return false;
+}
+
+int _minPeriod(String s) {
+  final n = s.length;
+  final pi = List<int>.filled(n, 0);
+  for (var i = 1; i < n; i++) {
+    var j = pi[i - 1];
+    while (j > 0 && s.codeUnitAt(i) != s.codeUnitAt(j)) {
+      j = pi[j - 1];
+    }
+    if (s.codeUnitAt(i) == s.codeUnitAt(j)) j++;
+    pi[i] = j;
+  }
+  final p = n - pi[n - 1];
+  return p <= 0 ? n : p;
+}
+
+bool _isPeriodic(String s, int p) {
+  for (var i = p; i < s.length; i++) {
+    if (s.codeUnitAt(i) != s.codeUnitAt(i - p)) return false;
+  }
+  return true;
+}
+
 /// CC NDJSON → OpenAI SSE。与 proxy.mjs 的 createSseTranslator 逐分支对齐。
 class OpenAiSseTranslator {
   OpenAiSseTranslator(this.model, this.completionId, this.created);
@@ -47,6 +98,18 @@ class OpenAiSseTranslator {
   String? _unsupportedFinishReason;
   Map<String, dynamic>? _usage;
   int _toolCallIndex = 0;
+
+  /// 循环检测:最近正文尾部(上限 1500 字,避免无界增长)。
+  String _loopTail = '';
+  String? _lastToolSig;
+  String? _lastToolName;
+  int _sameToolSigStreak = 0;
+  int _sameToolNameStreak = 0;
+
+  /// 循环重提时带给上游的重复片段(尾部最多 300 字)。
+  String get loopExcerpt => _loopTail.length > 300
+      ? _loopTail.substring(_loopTail.length - 300)
+      : _loopTail;
 
   static String makeChunk(
     String id,
@@ -100,6 +163,15 @@ class OpenAiSseTranslator {
         if (text.isEmpty) break;
         _textLength += text.length;
         if (_textPreview.length < 120) _textPreview.write(text);
+        _loopTail += text;
+        if (_loopTail.length > 1500) {
+          _loopTail = _loopTail.substring(_loopTail.length - 1500);
+        }
+        // 同一段话来回说、越说越长:尾部窗口被同一小块铺满 3 次即判循环。
+        // 阈值:周期 ≥16 字(避免短句/标点误杀),窗口至少够 3 个周期。
+        if (_textLength >= 240 && hasTripleRepeatWindow(_loopTail)) {
+          throw LoopBreak('text-repeat len=$_textLength');
+        }
         final delta = _chunkIndex == 0
             ? {'role': 'assistant', 'content': text}
             : {'content': text};
@@ -125,6 +197,20 @@ class OpenAiSseTranslator {
         final name = (event['toolName'] ?? '').toString();
         final rawInput = event['input'];
         final args = rawInput is String ? rawInput : jsonEncode(rawInput ?? {});
+        // 同一个工具带同一参数连调 3 次:也是循环的典型症状。
+        final sig = '$name::$args';
+        _sameToolSigStreak = (sig == _lastToolSig) ? _sameToolSigStreak + 1 : 1;
+        _lastToolSig = sig;
+        _sameToolNameStreak =
+            (name.isNotEmpty && name == _lastToolName) ? _sameToolNameStreak + 1 : 1;
+        _lastToolName = name;
+        if (_sameToolSigStreak >= 3) {
+          throw LoopBreak('same-tool-sig name=$name x$_sameToolSigStreak');
+        }
+        // 同名连调放宽到 5 次:不同参数的连调可能是合法的分页/重试。
+        if (_sameToolNameStreak >= 5) {
+          throw LoopBreak('same-tool-name name=$name x$_sameToolNameStreak');
+        }
         final tcEntry = {
           'index': _toolCallIndex,
           'id': id,
@@ -159,9 +245,10 @@ class OpenAiSseTranslator {
         if (event['finishReason'] != null) {
           _rawFinishReason ??= event['finishReason'].toString();
         }
-        final fr = toOpenAiFinishReason(
-          _finishReason ?? mapFinishReason(event['finishReason'] ?? 'stop'),
-        );
+        // 部分上游只发 finish(无 finish-step),这里也要归一化记录,
+        // 否则 finishedWithStop 永远为 false,收尾转折逻辑无法触发。
+        _finishReason ??= mapFinishReason(event['finishReason'] ?? 'stop');
+        final fr = toOpenAiFinishReason(_finishReason!);
         final usage = event['totalUsage'] is Map
             ? Map<String, dynamic>.from(event['totalUsage'] as Map)
             : _usage;

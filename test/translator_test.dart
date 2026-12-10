@@ -84,6 +84,41 @@ void main() {
       t.parseLine('{"type":"start"}');
       expect(t.hasOutput, false);
     });
+
+    test('尾部三连复读抛 LoopBreak,正常短回复不误杀', () {
+      final loop = OpenAiSseTranslator('m', 'id', 1);
+      final seg = '正在为你生成第X轮方案草稿,请稍候。';
+      var broke = false;
+      for (var i = 0; i < 30 && !broke; i++) {
+        try {
+          loop.parseLine(jsonEncode({'type': 'text-delta', 'text': seg}));
+        } on LoopBreak {
+          broke = true;
+        }
+      }
+      expect(broke, true);
+
+      final normal = OpenAiSseTranslator('m', 'id', 1);
+      for (final s in ['你好,', '这是', '正常回复。']) {
+        expect(
+          () => normal.parseLine(jsonEncode({'type': 'text-delta', 'text': s})),
+          returnsNormally,
+        );
+      }
+    });
+
+    test('同一工具同参连调 3 次抛 LoopBreak', () {
+      final t = OpenAiSseTranslator('m', 'id', 1);
+      Map<String, dynamic> line(int i) => {
+        'type': 'tool-call',
+        'toolCallId': 'call_$i',
+        'toolName': 'read_file',
+        'input': {'path': 'a.dart'},
+      };
+      t.parseLine(jsonEncode(line(0)));
+      t.parseLine(jsonEncode(line(1)));
+      expect(() => t.parseLine(jsonEncode(line(2))), throwsA(isA<LoopBreak>()));
+    });
   });
 
   group('AnthropicSseTranslator', () {
