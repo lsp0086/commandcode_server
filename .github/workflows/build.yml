@@ -1,0 +1,148 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Analyze + Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.38.6'
+          cache: true
+
+      - name: Install Linux build deps (for analyze/plugins)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake git ninja-build pkg-config libgtk-3-dev liblzma-dev
+
+      - run: flutter pub get
+      - run: dart analyze --fatal-infos
+      - run: dart test
+
+  build:
+    name: Build ${{ matrix.os-name }}
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            os-name: macOS
+            build: macos
+          - os: windows-latest
+            os-name: Windows
+            build: windows
+          - os: ubuntu-latest
+            os-name: Linux
+            build: linux
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.38.6'
+          cache: true
+
+      - name: Install Linux dependencies
+        if: matrix.build == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake git ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev
+
+      - name: Enable desktop
+        run: flutter config --enable-${{ matrix.build }}-desktop
+
+      - run: flutter pub get
+
+      - name: Embed Linux icon
+        if: matrix.build == 'linux'
+        run: dart run tool/embed_linux_icon.dart
+
+      - name: Build macOS
+        if: matrix.build == 'macos'
+        run: |
+          flutter build macos --release
+          APP_NAME="commandcode_server"
+          if [ -f "macos/Flutter/ephemeral/.app_filename" ]; then
+            APP_NAME="$(xargs < macos/Flutter/ephemeral/.app_filename)"
+          fi
+          echo "APP_NAME=$APP_NAME" >> "$GITHUB_ENV"
+          ditto -c -k --sequesterRsrc --keepParent "build/macos/Build/Products/Release/$APP_NAME" "commandcode_server-macos.zip"
+
+      - name: Build Windows
+        if: matrix.build == 'windows'
+        run: flutter build windows --release
+
+      - name: Build Linux
+        if: matrix.build == 'linux'
+        run: flutter build linux --release
+
+      - name: Package Windows
+        if: matrix.build == 'windows'
+        shell: pwsh
+        run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath commandcode_server-windows.zip
+
+      - name: Package Linux
+        if: matrix.build == 'linux'
+        run: tar -czf commandcode_server-linux.tar.gz -C build/linux/x64/release bundle
+
+      - name: Upload artifact (macOS)
+        if: matrix.build == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: commandcode_server-macos
+          path: commandcode_server-macos.zip
+
+      - name: Upload artifact (Windows)
+        if: matrix.build == 'windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: commandcode_server-windows
+          path: commandcode_server-windows.zip
+
+      - name: Upload artifact (Linux)
+        if: matrix.build == 'linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: commandcode_server-linux
+          path: commandcode_server-linux.tar.gz
+
+  release:
+    name: Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/commandcode_server-macos/commandcode_server-macos.zip
+            dist/commandcode_server-windows/commandcode_server-windows.zip
+            dist/commandcode_server-linux/commandcode_server-linux.tar.gz
+          generate_release_notes: true
