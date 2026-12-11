@@ -279,6 +279,12 @@ class _ServicePageState extends State<ServicePage> {
                         '给 CC 上游请求附加 x-cmd-zdr: 1',
                         (v) => c.updateConfig(zdr: v),
                       ),
+                      _switchRow(
+                        '自动续流',
+                        c.config.autoContinueStream,
+                        '收尾不再问用户,改由 AI 连审 3 轮',
+                        (v) => c.updateConfig(autoContinueStream: v),
+                      ),
                     ],
                   ),
                 ],

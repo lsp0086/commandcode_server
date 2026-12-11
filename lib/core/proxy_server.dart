@@ -107,6 +107,7 @@ class ProxyServer {
     this.streamHardIdleTimeout,
     this.nonStreamIdleTimeout = const Duration(seconds: 90),
     this.emptySystemPlaceholder = true,
+    this.autoContinueStream = false,
     this.cliMode = CcDefaults.cliMode,
     Map<String, String>? virtualModels,
   }) : _gate = RequestGate(maxConcurrentRequests.clamp(1, 2000)),
@@ -168,6 +169,7 @@ class ProxyServer {
   Duration nonStreamIdleTimeout;
 
   bool emptySystemPlaceholder;
+  bool autoContinueStream;
   String cliMode;
 
   /// 并发已满时单个请求的排队等待秒数,超过则明确回 429(快速失败)。
@@ -611,6 +613,86 @@ class ProxyServer {
     return content.contains('已完成');
   }
 
+  /// 自动续流第 [round] 轮综合审计:问上游「任务是否真的全部完成」。
+  /// 返回 true = 已完成,false = 未完成,null = 无法判定(上游失败 / 结论不明)。
+  Future<bool?> _auditTaskDone({
+    required Map<String, dynamic> openaiReq,
+    required List<dynamic> messages,
+    required String turnText,
+    required Map<String, String> headers,
+    required String sessionId,
+    required int round,
+  }) async {
+    final auditReq = Map<String, dynamic>.from(openaiReq);
+    final msgs = List<dynamic>.from(messages);
+    final text = turnText.trim();
+    if (text.isNotEmpty) {
+      msgs.add({'role': 'assistant', 'content': text});
+    }
+    msgs.add({
+      'role': 'user',
+      'content': '请对当前任务做第 $round/3 轮综合审计:对照最初的需求、'
+          '已经完成的全部操作与工具结果,判断任务是否真的全部完成。\n'
+          '只输出一行结论,格式必须是「结论:已完成」或「结论:未完成」;'
+          '未完成时在结论后另起一行写明还缺哪些工作。不要调用任何工具。',
+    });
+    auditReq['messages'] = msgs;
+    final ccBody = buildCcRequest(
+      auditReq,
+      device: device,
+      cliMode: cliMode,
+      emptySystemPlaceholder: emptySystemPlaceholder,
+    );
+    UpstreamResult result;
+    try {
+      result = await upstream.forwardGenerate(
+        ccBody: ccBody,
+        sessionId: sessionId,
+        incomingHeaders: headers,
+      );
+    } catch (e) {
+      log.warn('自动续流审计第 $round/3 轮请求失败: $e');
+      return null;
+    }
+    if (result.attempts > 1) retriedRequests++;
+    if (!result.ok || result.response == null) {
+      log.warn('自动续流审计第 $round/3 轮上游返回 ${result.status}');
+      return null;
+    }
+    final buf = StringBuffer();
+    try {
+      await pumpLines(
+        result.response!,
+        (line) async {
+          final trimmed = line.trim();
+          if (trimmed.isEmpty) return;
+          Map<String, dynamic> event;
+          try {
+            final decoded = jsonDecode(trimmed);
+            if (decoded is! Map<String, dynamic>) return;
+            event = decoded;
+          } catch (_) {
+            return;
+          }
+          if (event['type'] != 'text-delta') return;
+          if (buf.length >= 2000) return;
+          buf.write((event['text'] ?? '').toString());
+        },
+        idle: streamIdleTimeout,
+        hardIdle: effectiveStreamHardIdleTimeout,
+      );
+    } catch (e) {
+      log.warn('自动续流审计第 $round/3 轮读取失败: $e');
+    }
+    final verdict = buf.toString();
+    log.info('自动续流审计第 $round/3 轮结论: '
+        '"${verdict.length > 160 ? '${verdict.substring(0, 160)}…' : verdict}"');
+    // 先判「未完成」:像「未完成,请继续」这类回答里也含「完成」二字。
+    if (verdict.contains('未完成')) return false;
+    if (verdict.contains('已完成')) return true;
+    return null;
+  }
+
   /// 「已完成」终结(流式):直接给 IDE 一个 stop 收尾,不跑上游。
   Future<void> _emitTaskDoneStream(
     HttpResponse res,
@@ -795,7 +877,8 @@ class ProxyServer {
         messages is List && messages.isNotEmpty && messages.last is Map
         ? (messages.last as Map)['role']?.toString()
         : null;
-    if (isStream && toolCount > 0 && lastRole == 'tool') {
+    // 自动续流下审计判未完成也要能续跑,所以不再要求最后一条必须是工具结果。
+    if (isStream && toolCount > 0 && (lastRole == 'tool' || autoContinueStream)) {
       continueGenerate = () async {
         final retryReq = Map<String, dynamic>.from(openaiReq);
         retryReq['messages'] = List<dynamic>.from(messages as List)
@@ -851,6 +934,20 @@ class ProxyServer {
       };
     }
 
+    // 自动续流:收尾不再弹假审批,改为连问 3 轮综合审计;
+    // 任一轮判未完成就直接续跑,三轮都判已完成才静默收尾。
+    Future<bool?> Function(String turnText, int round)? auditTask;
+    if (isStream && autoContinueStream && toolCount > 0) {
+      auditTask = (turnText, round) => _auditTaskDone(
+        openaiReq: openaiReq,
+        messages: messages is List ? messages : const [],
+        turnText: turnText,
+        headers: headers,
+        sessionId: sessionId,
+        round: round,
+      );
+    }
+
     if (isStream) {
       await _chatStream(
         res,
@@ -861,6 +958,7 @@ class ProxyServer {
         continueGenerate: continueGenerate,
         loopRetry: loopRetry,
         askTool: askTool,
+        auditTask: auditTask,
       );
     } else {
       await _chatNonStream(res, result, model, completionId, created);
@@ -876,6 +974,7 @@ class ProxyServer {
     Future<UpstreamResult?> Function()? continueGenerate,
     Future<UpstreamResult?> Function(String detail, String excerpt)? loopRetry,
     String? askTool,
+    Future<bool?> Function(String turnText, int round)? auditTask,
   }) async {
     streamRequests++;
     var translator = OpenAiSseTranslator(model, completionId, created);
@@ -893,6 +992,133 @@ class ProxyServer {
 
     Future<void> writeOut(String s) async {
       await writer.write(s);
+    }
+
+    // 自动续流预算:一次请求最多续跑 2 轮,避免审计与续跑互相套娃。
+    var autoContinues = 0;
+    const maxAutoContinues = 2;
+
+    // 一轮续跑:把上游后续输出并入同一个助手消息。
+    // 返回 null 表示续跑不可用/失败(调用方交回原路径收尾);
+    // closed=true 表示续跑回合带工具调用,finish 块已原样写出,只需补 [DONE];
+    // 否则返回扣留的 finish 块(只叙述的收尾),留给审计决定继续还是收尾。
+    Future<({String text, List<String>? heldFinish, bool closed})?>
+    continueOnce() async {
+      final generator = continueGenerate;
+      if (generator == null) return null;
+      UpstreamResult? retry;
+      try {
+        retry = await generator();
+      } catch (e) {
+        log.warn('自动续流续跑请求失败: $e');
+        return null;
+      }
+      if (retry == null || !retry.ok || retry.response == null) {
+        log.warn('自动续流续跑上游返回 ${retry?.status},无法续跑');
+        return null;
+      }
+      final cont = OpenAiSseTranslator(model, completionId, created);
+      List<String>? contHeld;
+      await pumpLines(
+        retry.response!,
+        (line) async {
+          if (line.trim().isEmpty) return;
+          final events = cont.parseLine(line);
+          if (events == null || events.isEmpty) return;
+          // 只叙述、零工具调用、finish=stop:先扣住,等审计判定后再决定写法。
+          if (line.contains('"type":"finish"') &&
+              cont.finishedWithStop &&
+              cont.toolCallCount == 0) {
+            contHeld = events;
+            return;
+          }
+          await writeOut(events.join());
+        },
+        idle: streamIdleTimeout,
+        hardIdle: effectiveStreamHardIdleTimeout,
+        onIdle: (quiet) => log.info(
+          '自动续流续跑上游静默 ${quiet.inSeconds}s,继续保活等待 (/v1/chat/completions)',
+        ),
+      );
+      if (writer.clientGone) return null;
+      if (cont.upstreamError != null ||
+          cont.incompleteDetail() != null ||
+          !cont.hasOutput) {
+        log.warn('自动续流续跑未产出可用结果(finish=${cont.debugFinishReason} '
+            'hasOutput=${cont.hasOutput} upstreamError=${cont.upstreamError})');
+        return null;
+      }
+      translator = cont;
+      return (
+        text: cont.auditText,
+        heldFinish: contHeld,
+        closed: cont.toolCallCount > 0,
+      );
+    }
+
+    // 自动续流统一收尾:连问 3 轮综合审计。
+    // 任一轮判未完成即停止审计、直接续跑;三轮都判已完成才静默收尾。
+    // 返回非空 endReason 表示已收尾;null 表示续跑不可用,调用方按原路径处理。
+    Future<String?> autoAuditFinish({
+      required String turnText,
+      List<String>? finishEvents,
+    }) async {
+      final audit = auditTask;
+      if (audit == null) return null;
+      var text = turnText;
+      var held = finishEvents;
+      while (true) {
+        var done = true;
+        for (var round = 1; round <= 3; round++) {
+          bool? verdict;
+          try {
+            verdict = await audit(text, round);
+          } catch (e) {
+            log.warn('自动续流审计第 $round/3 轮异常: $e');
+            verdict = null;
+          }
+          if (verdict == false) {
+            log.warn('自动续流审计第 $round/3 轮判定未完成,停止审计并直接续跑');
+            done = false;
+            break;
+          }
+          if (verdict == null) {
+            log.warn('自动续流审计第 $round/3 轮未给出明确结论,按已完成处理');
+          } else {
+            log.info('自动续流审计第 $round/3 轮判定已完成');
+          }
+        }
+        if (done) {
+          // 静默收尾:有扣留的 finish 块就原样写回(保留 usage),否则补一个 stop。
+          if (held != null) {
+            await writeOut(held.join());
+          } else {
+            await writeOut(OpenAiSseTranslator.makeChunk(
+              completionId,
+              created,
+              model,
+              {},
+              'stop',
+              null,
+            ));
+          }
+          await writeOut(translator.doneEvent);
+          return 'audit-done';
+        }
+        if (continueGenerate == null || autoContinues >= maxAutoContinues) {
+          log.warn('审计判定未完成,但续跑不可用(已续跑 $autoContinues 次),按原路径收尾');
+          return null;
+        }
+        autoContinues++;
+        final cont = await continueOnce();
+        if (cont == null) return null;
+        if (cont.closed) {
+          await writeOut(translator.doneEvent);
+          return 'auto-continue';
+        }
+        text = cont.text;
+        held = cont.heldFinish;
+      }
     }
 
     // 流确实要被中断时,不再直接断流:客户端声明了提问工具就伪造一次
@@ -967,19 +1193,45 @@ class ProxyServer {
       return !writer.clientGone;
     }
 
-    Future<bool> emitInterruptAsk(String reason) => emitAsk(
-      question: '模型连接中断($reason)。当前任务是否已完成?',
-      tailEvents: const [],
-      logText: '流中断($reason)',
-    );
+    Future<bool> emitInterruptAsk(String reason) async {
+      // 自动续流:中断也走审计——审计判未完成时还能靠续跑把这一回合救回来。
+      if (auditTask != null) {
+        final handled = await autoAuditFinish(turnText: translator.auditText);
+        log.warn(handled == null
+            ? '流中断($reason),自动续流未能收尾,按原路径上报错误'
+            : '流中断($reason),自动续流已收尾($handled)');
+        return handled != null;
+      }
+      return emitAsk(
+        question: '模型连接中断($reason)。当前任务是否已完成?',
+        tailEvents: const [],
+        logText: '流中断($reason)',
+      );
+    }
 
     // 模型正常收尾(finish=stop、无工具调用)时,不直接让 IDE 结束任务,
     // 而是转成一次「是否已完成」的确认,避免模型提前判定任务完成。
-    Future<bool> emitFinishAsk(List<String> finishEvents) => emitAsk(
-      question: '模型已结束本轮回复。当前任务是否已完成?',
-      tailEvents: finishEvents,
-      logText: '模型结束回复',
-    );
+    // 自动续流开启时不再问用户,改由三轮综合审计决定续跑还是收尾。
+    Future<bool> emitFinishAsk(List<String> finishEvents) async {
+      if (auditTask != null) {
+        final handled = await autoAuditFinish(
+          turnText: translator.auditText,
+          finishEvents: finishEvents,
+        );
+        if (handled != null) return true;
+        // 审计判未完成但续跑不可用:扣住的 finish 块必须写回,
+        // 否则客户端只收到 [DONE] 会因缺少 finish_reason 判定流中断。
+        await writeOut(finishEvents.join());
+        await writeOut(translator.doneEvent);
+        log.warn('自动续流未能续跑,按原样 stop 收尾');
+        return !writer.clientGone;
+      }
+      return emitAsk(
+        question: '模型已结束本轮回复。当前任务是否已完成?',
+        tailEvents: finishEvents,
+        logText: '模型结束回复',
+      );
+    }
 
     try {
       // 上游已 200:立即建立 SSE 并先发一条保活注释行。
@@ -1021,8 +1273,8 @@ class ProxyServer {
           }
           if (events == null || events.isEmpty) return;
           // finish=stop 且零 tool-call:模型在说「本轮结束了」。该 finish 块
-          // 先扣住不写,等续跑决策后决定是原样收尾还是改成假审批。
-          if (askTool != null &&
+          // 先扣住不写,等续跑/审计决策后决定原样收尾还是改成假审批。
+          if ((askTool != null || auditTask != null) &&
               line.contains('"type":"finish"') &&
               t.finishedWithStop &&
               t.toolCallCount == 0) {
@@ -1184,7 +1436,8 @@ class ProxyServer {
       // 长上下文下上游偶发「只叙述计划、零 tool-call、finish=stop」的提前
       // 收尾。对 agent 回环的短叙述回合自动续跑一次,把后续工具调用接在
       // 同一个助手消息里,避免 IDE 把任务当成正常结束。
-      if (continueGenerate != null &&
+      if (auditTask == null &&
+          continueGenerate != null &&
           translator.finishedWithStop &&
           translator.toolCallCount == 0 &&
           translator.textLength <= 200) {

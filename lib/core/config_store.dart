@@ -26,6 +26,7 @@ class AppConfig {
     List<String>? switchOptionsInit,
     int switchActiveIndexInit = 0,
     this.emptySystemPlaceholder = true,
+    this.autoContinueStream = false,
     this.cliMode = 'agent',
     this.cliSessionMode = 'interactive',
     this.zdr = false,
@@ -110,6 +111,10 @@ class AppConfig {
 
   /// 无 system prompt 时发空格占位,阻止 CC 上游注入约 7.5K token 默认提示词。
   bool emptySystemPlaceholder;
+
+  /// 自动续流:流式收尾不再弹用户确认(假审批),改由 AI 连审 3 轮;
+  /// 任一轮判未完成直接续跑拼接,三轮全过才返回审计收尾。
+  bool autoContinueStream;
 
   /// 信封 mode(agent / learning / custom-agent / ...)。
   String cliMode;
@@ -233,6 +238,8 @@ class AppConfig {
         }
         config.emptySystemPlaceholder =
             json['emptySystemPlaceholder'] as bool? ?? config.emptySystemPlaceholder;
+        config.autoContinueStream =
+            json['autoContinueStream'] as bool? ?? config.autoContinueStream;
         config.cliMode = json['cliMode'] as String? ?? config.cliMode;
         config.cliSessionMode = json['cliSessionMode'] as String? ?? config.cliSessionMode;
         config.zdr = json['zdr'] as bool? ?? config.zdr;
@@ -271,6 +278,7 @@ class AppConfig {
         'switchOptionsByAlias': switchOptionsByAlias,
         'switchActiveByAlias': switchActiveByAlias,
         'emptySystemPlaceholder': emptySystemPlaceholder,
+        'autoContinueStream': autoContinueStream,
         'cliMode': cliMode,
         'cliSessionMode': cliSessionMode,
         'zdr': zdr,

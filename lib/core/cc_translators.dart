@@ -85,6 +85,9 @@ class OpenAiSseTranslator {
   /// 续跑判定用:本回合工具调用数量、正文总长度、是否以正常 stop 收尾。
   int get toolCallCount => _toolCallIndex;
   int get textLength => _textLength;
+
+  /// 自动续流审计用:本回合正文(最多前 6000 字,审计只看结论不需要全文)。
+  String get auditText => _fullText.toString();
   bool get finishedWithStop => _sawFinish && _finishReason == 'stop';
   String get reasoningPreview => _reasoningPreview.length > 120
       ? '${_reasoningPreview.toString().substring(0, 120)}…'
@@ -93,6 +96,8 @@ class OpenAiSseTranslator {
   bool _sawFinish = false;
   int _chunkIndex = 0;
   int _textLength = 0;
+  final StringBuffer _fullText = StringBuffer();
+  int _fullTextLen = 0;
   String? _rawFinishReason;
   String? _finishReason;
   String? _unsupportedFinishReason;
@@ -162,6 +167,8 @@ class OpenAiSseTranslator {
         final text = (event['text'] ?? event['delta'] ?? '').toString();
         if (text.isEmpty) break;
         _textLength += text.length;
+        _fullTextLen += text.length;
+        if (_fullTextLen <= 6000) _fullText.write(text);
         if (_textPreview.length < 120) _textPreview.write(text);
         _loopTail += text;
         if (_loopTail.length > 1500) {

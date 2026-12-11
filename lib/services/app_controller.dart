@@ -84,6 +84,7 @@ class AppController extends ChangeNotifier {
       streamIdleTimeout: Duration(seconds: config.streamIdleSeconds),
       nonStreamIdleTimeout: Duration(seconds: config.nonStreamIdleSeconds),
       emptySystemPlaceholder: config.emptySystemPlaceholder,
+      autoContinueStream: config.autoContinueStream,
       cliMode: config.cliMode,
       virtualModels: config.virtualModels,
     );
@@ -241,6 +242,7 @@ class AppController extends ChangeNotifier {
     s.streamIdleTimeout = Duration(seconds: config.streamIdleSeconds);
     s.nonStreamIdleTimeout = Duration(seconds: config.nonStreamIdleSeconds);
     s.emptySystemPlaceholder = config.emptySystemPlaceholder;
+    s.autoContinueStream = config.autoContinueStream;
     s.cliMode = config.cliMode;
     upstream.maxAttempts = config.maxAttempts;
     upstream.retryInterval = Duration(seconds: config.retryIntervalSeconds);
@@ -269,6 +271,7 @@ class AppController extends ChangeNotifier {
     bool? autoRefreshModels,
     int? refreshIntervalSeconds,
     bool? emptySystemPlaceholder,
+    bool? autoContinueStream,
     String? cliMode,
     String? cliSessionMode,
     bool? zdr,
@@ -304,6 +307,9 @@ class AppController extends ChangeNotifier {
     }
     if (emptySystemPlaceholder != null) {
       config.emptySystemPlaceholder = emptySystemPlaceholder;
+    }
+    if (autoContinueStream != null) {
+      config.autoContinueStream = autoContinueStream;
     }
     if (cliMode != null) config.cliMode = cliMode;
     if (cliSessionMode != null) config.cliSessionMode = cliSessionMode;

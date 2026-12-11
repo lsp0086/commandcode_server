@@ -65,7 +65,25 @@ const toolCallTurn = [
   '{"type":"finish","finishReason":"tool-calls","totalUsage":{"inputTokens":120,"outputTokens":20}}',
 ];
 
-Future<ProxyServer> startProxy(SequencedFakeCc fake, KeyPool pool) async {
+/// 自动续流审计回答(已完成)。
+const auditDoneTurn = [
+  '{"type":"start"}',
+  '{"type":"text-delta","text":"结论:已完成"}',
+  '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":80,"outputTokens":6}}',
+];
+
+/// 自动续流审计回答(未完成)。
+const auditNotDoneTurn = [
+  '{"type":"start"}',
+  '{"type":"text-delta","text":"结论:未完成\\n还缺 UI 截图验证"}',
+  '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":80,"outputTokens":12}}',
+];
+
+Future<ProxyServer> startProxy(
+  SequencedFakeCc fake,
+  KeyPool pool, {
+  bool autoContinueStream = false,
+}) async {
   final upstream = CcUpstream(
     pool: pool,
     device: DeviceProfile(),
@@ -82,6 +100,7 @@ Future<ProxyServer> startProxy(SequencedFakeCc fake, KeyPool pool) async {
     upstream: upstream,
     log: LogStore(),
     device: DeviceProfile(),
+    autoContinueStream: autoContinueStream,
     modelsProvider: () async => const [],
   );
   await server.start();
@@ -352,6 +371,64 @@ void main() {
       );
       expect(fake.generateCount, 1, reason: '未完成应继续跑上游');
       expect(sse, isNot(contains('任务已完成。')));
+    } finally {
+      await server.stop();
+      await fake.stop();
+    }
+  });
+
+  test('自动续流:三轮审计都判已完成,静默 stop 收尾不弹假审批', () async {
+    final fake = SequencedFakeCc([
+      narrationOnly,
+      auditDoneTurn,
+      auditDoneTurn,
+      auditDoneTurn,
+    ]);
+    await fake.start();
+    final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
+    final server = await startProxy(fake, pool, autoContinueStream: true);
+    try {
+      final sse = await chatStream(
+        server,
+        bodyWith([
+          {'role': 'user', 'content': '优化对话流 UI'},
+        ]),
+      );
+      expect(fake.generateCount, 4, reason: '1 轮正文 + 3 轮综合审计');
+      expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
+      expect(sse, contains('"finish_reason":"stop"'));
+      expect(sse, isNot(contains('AskUserQuestion')));
+      expect(
+        fake.seenBodies.where((b) => b.contains('综合审计')).length,
+        3,
+        reason: '审计追问必须带综合审计提示',
+      );
+    } finally {
+      await server.stop();
+      await fake.stop();
+    }
+  });
+
+  test('自动续流:审计判未完成就停止审计,直接续跑拼接', () async {
+    final fake = SequencedFakeCc([
+      narrationOnly,
+      auditNotDoneTurn,
+      toolCallTurn,
+    ]);
+    await fake.start();
+    final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
+    final server = await startProxy(fake, pool, autoContinueStream: true);
+    try {
+      final sse = await chatStream(
+        server,
+        bodyWith([
+          {'role': 'user', 'content': '优化对话流 UI'},
+        ]),
+      );
+      expect(fake.generateCount, 3, reason: '正文 + 第 1 轮审计 + 续跑,不再问后两轮');
+      expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
+      expect(sse, contains('"finish_reason":"tool_calls"'));
+      expect(fake.seenBodies.last, contains('请继续执行'));
     } finally {
       await server.stop();
       await fake.stop();
