@@ -512,17 +512,24 @@ void main() {
     final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
     final server = await startProxy(fake, pool, autoContinueStream: true);
     try {
-      final req = await client.postUrl(
-        Uri.parse('http://127.0.0.1:${server.boundPort}/v1/chat/completions'),
-      );
-      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer sk-cc-test');
-      req.headers.contentType = ContentType.json;
-      req.write(jsonEncode(bodyWith([
+      // 用裸 socket 发请求且完全不读响应,模拟 IDE 进程被关掉。
+      // 走 HttpClient「读完 + detachSocket + destroy」时客户端接收缓冲已空,
+      // 只会发 FIN;Linux 内核仍会 ACK 代理后续的保活写入,代理根本感知不到
+      // 对端已走(CI 上该用例因此一直挂到 20s 超时)。不读响应则接收缓冲里
+      // 留着未读的 SSE 数据,destroy 时内核回 RST,保活写入立刻失败,
+      // 正好验证心跳断连检查。
+      final socket = await Socket.connect('127.0.0.1', server.boundPort);
+      final payload = utf8.encode(jsonEncode(bodyWith([
         {'role': 'user', 'content': '优化对话流 UI'},
       ])));
-      final res = await req.close();
-      expect(res.statusCode, 200);
-      final socket = await res.detachSocket();
+      socket.write('POST /v1/chat/completions HTTP/1.1\r\n'
+          'Host: 127.0.0.1:${server.boundPort}\r\n'
+          'Authorization: Bearer sk-cc-test\r\n'
+          'Content-Type: application/json\r\n'
+          'Content-Length: ${payload.length}\r\n'
+          '\r\n');
+      socket.add(payload);
+      await socket.flush();
 
       // 等第 1 轮审计打到上游后,再模拟 IDE 取消/关闭连接。
       expect(
