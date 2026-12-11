@@ -66,9 +66,14 @@ class SerializedSseWriter {
   final HttpResponse _res;
   Future<void> _chain = Future<void>.value();
 
-  /// 已确认连接不可用(写失败)。
+  /// 已确认连接不可用(写失败 / 心跳超时)。
   bool clientGone = false;
   String? writeError;
+
+  /// 单次 write + flush 的最长时间。客户端静默断开(进程被杀 / 窗口关闭)时,
+  /// 底层 flush 可能永远不完成;没有超时兜底的话,保活与自动审计心跳会一直
+  /// 挂在半死连接上,白占上游并发。
+  static const Duration flushTimeout = Duration(seconds: 5);
 
   /// 写入一段 SSE 文本;返回 false 表示连接已不可用。
   Future<bool> write(String text) {
@@ -76,7 +81,7 @@ class SerializedSseWriter {
       if (clientGone) return false;
       try {
         _res.write(text);
-        await _res.flush();
+        await _res.flush().timeout(flushTimeout);
         return true;
       } catch (e) {
         clientGone = true;
@@ -87,6 +92,11 @@ class SerializedSseWriter {
     _chain = task.then<void>((_) {});
     return task;
   }
+}
+
+/// 客户端已断开(心跳写失败):中止当前上游读取,尽快释放并发。
+class _ClientGoneAbort implements Exception {
+  const _ClientGoneAbort();
 }
 
 /// 本地代理服务:对外固定地址 + 固定 API Key,对内轮换 Command Code Key 重试。
@@ -432,10 +442,12 @@ class ProxyServer {
     Duration? idle,
     Duration? hardIdle,
     void Function(Duration quiet)? onIdle,
+    bool Function()? shouldAbort,
   }) async {
     final lines = res.transform(utf8.decoder).transform(const LineSplitter());
     if (idle == null || idle <= Duration.zero) {
       await for (final line in lines) {
+        if (shouldAbort?.call() ?? false) throw const _ClientGoneAbort();
         await onLine(line);
       }
       return;
@@ -449,6 +461,7 @@ class ProxyServer {
             sink.addError(TimeoutException('STREAM_IDLE_TIMEOUT')),
       );
       await for (final line in stream) {
+        if (shouldAbort?.call() ?? false) throw const _ClientGoneAbort();
         await onLine(line);
       }
       return;
@@ -475,6 +488,7 @@ class ProxyServer {
         lastActivity = DateTime.now();
         softNotified = false;
         try {
+          if (shouldAbort?.call() ?? false) throw const _ClientGoneAbort();
           await onLine(line);
         } catch (e, st) {
           fail(e, st);
@@ -493,6 +507,12 @@ class ProxyServer {
     final tickMs = (hard.inMilliseconds ~/ 4).clamp(100, 1000);
     watchdog = Timer.periodic(Duration(milliseconds: tickMs), (_) {
       if (done.isCompleted) return;
+      // 客户端已断开:立刻掐掉上游读取,不再空转占用并发。
+      if (shouldAbort?.call() ?? false) {
+        fail(const _ClientGoneAbort());
+        sub.cancel();
+        return;
+      }
       final quiet = DateTime.now().difference(lastActivity);
       if (quiet >= hard) {
         // 真正的假死:断开上游,由调用方按可重试错误收尾
@@ -525,7 +545,12 @@ class ProxyServer {
     res.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
     res.headers.set('X-Accel-Buffering', 'no');
     res.bufferOutput = false; // 关闭输出缓冲,SSE 事件逐条到达
-    await res.flush();
+    try {
+      await res.flush().timeout(SerializedSseWriter.flushTimeout);
+    } catch (_) {
+      // 客户端已断开(flush 挂住 / 连接失效):继续往下走,
+      // 由后续写失败与心跳确认尽早收尾并释放并发。
+    }
   }
 
   Timer? _startKeepalive(
@@ -550,7 +575,7 @@ class ProxyServer {
 
   static Future<void> _closeQuietly(HttpResponse res) async {
     try {
-      await res.close();
+      await res.close().timeout(SerializedSseWriter.flushTimeout);
     } catch (_) {}
   }
 
@@ -615,6 +640,7 @@ class ProxyServer {
 
   /// 自动续流第 [round] 轮综合审计:问上游「任务是否真的全部完成」。
   /// 返回 true = 已完成,false = 未完成,null = 无法判定(上游失败 / 结论不明)。
+  /// [clientGone] 为真时立即中止本轮审计(客户端已断开,不再占用上游并发)。
   Future<bool?> _auditTaskDone({
     required Map<String, dynamic> openaiReq,
     required List<dynamic> messages,
@@ -622,7 +648,9 @@ class ProxyServer {
     required Map<String, String> headers,
     required String sessionId,
     required int round,
+    bool Function()? clientGone,
   }) async {
+    if (clientGone?.call() ?? false) throw const _ClientGoneAbort();
     final auditReq = Map<String, dynamic>.from(openaiReq);
     final msgs = List<dynamic>.from(messages);
     final text = turnText.trim();
@@ -680,10 +708,15 @@ class ProxyServer {
         },
         idle: streamIdleTimeout,
         hardIdle: effectiveStreamHardIdleTimeout,
+        shouldAbort: clientGone,
       );
+    } on _ClientGoneAbort {
+      log.info('自动续流审计第 $round/3 轮读取中止:客户端已断开');
+      rethrow;
     } catch (e) {
       log.warn('自动续流审计第 $round/3 轮读取失败: $e');
     }
+    if (clientGone?.call() ?? false) throw const _ClientGoneAbort();
     final verdict = buf.toString();
     log.info('自动续流审计第 $round/3 轮结论: '
         '"${verdict.length > 160 ? '${verdict.substring(0, 160)}…' : verdict}"');
@@ -936,15 +969,18 @@ class ProxyServer {
 
     // 自动续流:收尾不再弹假审批,改为连问 3 轮综合审计;
     // 任一轮判未完成就直接续跑,三轮都判已完成才静默收尾。
-    Future<bool?> Function(String turnText, int round)? auditTask;
+    // clientGone 由 _chatStream 注入:心跳确认客户端已断开时立即中止审计。
+    Future<bool?> Function(String turnText, int round, bool Function()? clientGone)?
+    auditTask;
     if (isStream && autoContinueStream && toolCount > 0) {
-      auditTask = (turnText, round) => _auditTaskDone(
+      auditTask = (turnText, round, clientGone) => _auditTaskDone(
         openaiReq: openaiReq,
         messages: messages is List ? messages : const [],
         turnText: turnText,
         headers: headers,
         sessionId: sessionId,
         round: round,
+        clientGone: clientGone,
       );
     }
 
@@ -974,7 +1010,8 @@ class ProxyServer {
     Future<UpstreamResult?> Function()? continueGenerate,
     Future<UpstreamResult?> Function(String detail, String excerpt)? loopRetry,
     String? askTool,
-    Future<bool?> Function(String turnText, int round)? auditTask,
+    Future<bool?> Function(String turnText, int round, bool Function()? clientGone)?
+    auditTask,
   }) async {
     streamRequests++;
     var translator = OpenAiSseTranslator(model, completionId, created);
@@ -994,6 +1031,18 @@ class ProxyServer {
       await writer.write(s);
     }
 
+    bool isClientGone() => writer.clientGone;
+
+    // 自动审计 / 续跑期间客户端可能已经断开(IDE 取消或关闭窗口)。
+    // 主动补一条保活并确认写入成功:失败说明连接已不可用,后续必须
+    // 立刻停止审计与续跑,不能客户端已走、代理还占着上游并发空转。
+    Future<bool> confirmClientAlive() async {
+      if (writer.clientGone) return false;
+      final ok = await writer.write(': keepalive\n\n');
+      if (ok) keepalives++;
+      return ok;
+    }
+
     // 自动续流预算:一次请求最多续跑 2 轮,避免审计与续跑互相套娃。
     var autoContinues = 0;
     const maxAutoContinues = 2;
@@ -1006,6 +1055,7 @@ class ProxyServer {
     continueOnce() async {
       final generator = continueGenerate;
       if (generator == null) return null;
+      if (writer.clientGone) return null;
       UpstreamResult? retry;
       try {
         retry = await generator();
@@ -1019,27 +1069,33 @@ class ProxyServer {
       }
       final cont = OpenAiSseTranslator(model, completionId, created);
       List<String>? contHeld;
-      await pumpLines(
-        retry.response!,
-        (line) async {
-          if (line.trim().isEmpty) return;
-          final events = cont.parseLine(line);
-          if (events == null || events.isEmpty) return;
-          // 只叙述、零工具调用、finish=stop:先扣住,等审计判定后再决定写法。
-          if (line.contains('"type":"finish"') &&
-              cont.finishedWithStop &&
-              cont.toolCallCount == 0) {
-            contHeld = events;
-            return;
-          }
-          await writeOut(events.join());
-        },
-        idle: streamIdleTimeout,
-        hardIdle: effectiveStreamHardIdleTimeout,
-        onIdle: (quiet) => log.info(
-          '自动续流续跑上游静默 ${quiet.inSeconds}s,继续保活等待 (/v1/chat/completions)',
-        ),
-      );
+      try {
+        await pumpLines(
+          retry.response!,
+          (line) async {
+            if (line.trim().isEmpty) return;
+            final events = cont.parseLine(line);
+            if (events == null || events.isEmpty) return;
+            // 只叙述、零工具调用、finish=stop:先扣住,等审计判定后再决定写法。
+            if (line.contains('"type":"finish"') &&
+                cont.finishedWithStop &&
+                cont.toolCallCount == 0) {
+              contHeld = events;
+              return;
+            }
+            await writeOut(events.join());
+          },
+          idle: streamIdleTimeout,
+          hardIdle: effectiveStreamHardIdleTimeout,
+          shouldAbort: isClientGone,
+          onIdle: (quiet) => log.info(
+            '自动续流续跑上游静默 ${quiet.inSeconds}s,继续保活等待 (/v1/chat/completions)',
+          ),
+        );
+      } on _ClientGoneAbort {
+        log.info('自动续流续跑中止:客户端已断开');
+        return null;
+      }
       if (writer.clientGone) return null;
       if (cont.upstreamError != null ||
           cont.incompleteDetail() != null ||
@@ -1058,7 +1114,8 @@ class ProxyServer {
 
     // 自动续流统一收尾:连问 3 轮综合审计。
     // 任一轮判未完成即停止审计、直接续跑;三轮都判已完成才静默收尾。
-    // 返回非空 endReason 表示已收尾;null 表示续跑不可用,调用方按原路径处理。
+    // 每轮先心跳确认客户端还在:已断开则立刻放弃审计,释放并发。
+    // 返回非空 endReason 表示已收尾;null 表示客户端已断开或续跑不可用。
     Future<String?> autoAuditFinish({
       required String turnText,
       List<String>? finishEvents,
@@ -1070,9 +1127,16 @@ class ProxyServer {
       while (true) {
         var done = true;
         for (var round = 1; round <= 3; round++) {
+          if (!await confirmClientAlive()) {
+            log.info('自动续流审计第 $round/3 轮前心跳失败:客户端已断开,停止审计');
+            return null;
+          }
           bool? verdict;
           try {
-            verdict = await audit(text, round);
+            verdict = await audit(text, round, isClientGone);
+          } on _ClientGoneAbort {
+            log.info('自动续流审计第 $round/3 轮中止:客户端已断开');
+            return null;
           } catch (e) {
             log.warn('自动续流审计第 $round/3 轮异常: $e');
             verdict = null;
@@ -1107,6 +1171,10 @@ class ProxyServer {
         }
         if (continueGenerate == null || autoContinues >= maxAutoContinues) {
           log.warn('审计判定未完成,但续跑不可用(已续跑 $autoContinues 次),按原路径收尾');
+          return null;
+        }
+        if (!await confirmClientAlive()) {
+          log.info('自动续流续跑前心跳失败:客户端已断开,停止续跑');
           return null;
         }
         autoContinues++;
@@ -1196,7 +1264,12 @@ class ProxyServer {
     Future<bool> emitInterruptAsk(String reason) async {
       // 自动续流:中断也走审计——审计判未完成时还能靠续跑把这一回合救回来。
       if (auditTask != null) {
+        if (!await confirmClientAlive()) {
+          log.info('流中断($reason):客户端已断开,不再审计');
+          return true;
+        }
         final handled = await autoAuditFinish(turnText: translator.auditText);
+        if (writer.clientGone) return true;
         log.warn(handled == null
             ? '流中断($reason),自动续流未能收尾,按原路径上报错误'
             : '流中断($reason),自动续流已收尾($handled)');
@@ -1214,11 +1287,16 @@ class ProxyServer {
     // 自动续流开启时不再问用户,改由三轮综合审计决定续跑还是收尾。
     Future<bool> emitFinishAsk(List<String> finishEvents) async {
       if (auditTask != null) {
+        if (!await confirmClientAlive()) {
+          log.info('模型结束回合/客户端已断开,不再审计');
+          return true;
+        }
         final handled = await autoAuditFinish(
           turnText: translator.auditText,
           finishEvents: finishEvents,
         );
         if (handled != null) return true;
+        if (writer.clientGone) return true;
         // 审计判未完成但续跑不可用:扣住的 finish 块必须写回,
         // 否则客户端只收到 [DONE] 会因缺少 finish_reason 判定流中断。
         await writeOut(finishEvents.join());
@@ -1294,6 +1372,7 @@ class ProxyServer {
           makeOnLine(translator),
           idle: streamIdleTimeout,
           hardIdle: effectiveStreamHardIdleTimeout,
+          shouldAbort: isClientGone,
           onIdle: (quiet) => log.info(
             '上游静默 ${quiet.inSeconds}s,继续保活等待 '
             '(/v1/chat/completions,联网搜索/长思考属正常)',
@@ -1336,10 +1415,15 @@ class ProxyServer {
             makeOnLine(cont),
             idle: streamIdleTimeout,
             hardIdle: effectiveStreamHardIdleTimeout,
+            shouldAbort: isClientGone,
             onIdle: (quiet) => log.info(
               '循环重提上游静默 ${quiet.inSeconds}s,继续保活等待 (/v1/chat/completions)',
             ),
           );
+        } on _ClientGoneAbort {
+          log.info('循环重提读取中止:客户端已断开');
+          endReason = 'client-gone';
+          return;
         } on LoopBreak catch (lb2) {
           // 重提后仍然循环:不再重试,按中断收尾,避免无限套娃。
           log.warn('重提后仍然循环(${lb2.detail}),按中断收尾');
@@ -1471,6 +1555,7 @@ class ProxyServer {
             },
             idle: streamIdleTimeout,
             hardIdle: effectiveStreamHardIdleTimeout,
+            shouldAbort: isClientGone,
             onIdle: (quiet) => log.info(
               '续跑上游静默 ${quiet.inSeconds}s,继续保活等待 (/v1/chat/completions)',
             ),
@@ -1519,6 +1604,10 @@ class ProxyServer {
       await writeOut(translator.doneEvent);
       successRequests++;
       endReason = 'success';
+    } on _ClientGoneAbort {
+      // 心跳 / 写事件确认客户端已断开:上游读取已掐断,直接释放并发。
+      log.info('客户端已断开,中止上游读取并释放并发 (/v1/chat/completions)');
+      endReason = 'client-gone';
     } on TimeoutException catch (_) {
       log.warn('上游流连续静默超过硬上限 /v1/chat/completions');
       if (await emitInterruptAsk('上游长时间无响应')) {

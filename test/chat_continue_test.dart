@@ -1,6 +1,7 @@
 // 端到端单测:agent 回环(最后一条是工具结果)下,上游回合只叙述计划、
 // 零 tool-call 且 finish=stop 时,代理自动续跑一次,把后续工具调用接在
 // 同一个助手消息里;普通提问(最后一条是 user)不触发续跑。
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -12,11 +13,16 @@ import 'package:commandcode_server/core/proxy_server.dart';
 import 'package:test/test.dart';
 
 /// 按 /alpha/generate 调用次数返回不同 NDJSON 的假上游。
-class SequencedFakeCc {
+abstract class FakeUpstream {
+  HttpServer get server;
+}
+
+class SequencedFakeCc implements FakeUpstream {
   SequencedFakeCc(this.sequence);
 
   final List<List<String>> sequence;
 
+  @override
   late final HttpServer server;
   final List<String> paths = [];
   final List<String> seenBodies = [];
@@ -54,6 +60,71 @@ const narrationOnly = [
   '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":100,"outputTokens":9}}',
 ];
 
+/// 主回合正常收尾;审计请求回一行事件后挂住不结束,
+/// 用来验证客户端断开后代理是否中止在途审计并释放并发。
+class HangingAuditFakeCc implements FakeUpstream {
+  @override
+  late final HttpServer server;
+  final List<String> seenBodies = [];
+  int generateCount = 0;
+  final _release = Completer<void>();
+
+  Future<void> start() async {
+    server = await HttpServer.bind('127.0.0.1', 0);
+    server.listen(_handle);
+  }
+
+  Future<void> stop() async {
+    if (!_release.isCompleted) _release.complete();
+    await server.close(force: true);
+  }
+
+  Future<void> _handle(HttpRequest req) async {
+    final body = utf8.decode(
+      await req.fold<List<int>>(<int>[], (a, b) => a..addAll(b)),
+    );
+    final res = req.response;
+    res.statusCode = 200;
+    if (req.uri.path != '/alpha/generate') {
+      res.headers.contentType = ContentType.json;
+      res.write('{}');
+      await res.close();
+      return;
+    }
+    generateCount++;
+    seenBodies.add(body);
+    res.headers.contentType =
+        ContentType('application', 'x-ndjson', charset: 'utf-8');
+    if (!body.contains('综合审计')) {
+      res.write(narrationOnly.join('\n'));
+      await res.close();
+      return;
+    }
+    res.write('{"type":"start"}\n');
+    await res.flush();
+    // 挂住:等代理主动断开(或测试收尾放行)。
+    await Future.any([
+      res.done.then((_) {}, onError: (_) {}),
+      _release.future,
+    ]);
+    try {
+      await res.close();
+    } catch (_) {}
+  }
+}
+
+Future<bool> _waitUntil(
+  bool Function() condition, {
+  required Duration timeout,
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (DateTime.now().isBefore(deadline)) {
+    if (condition()) return true;
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+  return condition();
+}
+
 const toolCallTurn = [
   '{"type":"start"}',
   '{"type":"start-step"}',
@@ -80,7 +151,7 @@ const auditNotDoneTurn = [
 ];
 
 Future<ProxyServer> startProxy(
-  SequencedFakeCc fake,
+  FakeUpstream fake,
   KeyPool pool, {
   bool autoContinueStream = false,
 }) async {
@@ -429,6 +500,49 @@ void main() {
       expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
       expect(sse, contains('"finish_reason":"tool_calls"'));
       expect(fake.seenBodies.last, contains('请继续执行'));
+    } finally {
+      await server.stop();
+      await fake.stop();
+    }
+  });
+
+  test('自动审计期间客户端断开:中止在途审计并释放并发', () async {
+    final fake = HangingAuditFakeCc();
+    await fake.start();
+    final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
+    final server = await startProxy(fake, pool, autoContinueStream: true);
+    try {
+      final req = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${server.boundPort}/v1/chat/completions'),
+      );
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer sk-cc-test');
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode(bodyWith([
+        {'role': 'user', 'content': '优化对话流 UI'},
+      ])));
+      final res = await req.close();
+      expect(res.statusCode, 200);
+      final socket = await res.detachSocket();
+
+      // 等第 1 轮审计打到上游后,再模拟 IDE 取消/关闭连接。
+      expect(
+        await _waitUntil(() => fake.generateCount >= 2,
+            timeout: const Duration(seconds: 5)),
+        isTrue,
+        reason: '第 1 轮审计应已发起',
+      );
+      socket.destroy();
+
+      // 心跳确认客户端已断开后:在途审计必须被掐断,并发闸门释放。
+      expect(
+        await _waitUntil(
+          () => (server.stats()['concurrency'] as Map)['active'] == 0,
+          timeout: const Duration(seconds: 20),
+        ),
+        isTrue,
+        reason: '客户端已断开,代理应中止审计并释放并发',
+      );
+      expect(fake.generateCount, 2, reason: '断开后不应继续审计或续跑');
     } finally {
       await server.stop();
       await fake.stop();
