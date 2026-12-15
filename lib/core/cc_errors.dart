@@ -13,6 +13,8 @@ const Map<int, Map<String, Object>> ccStatusMap = {
   500: {'status': 502, 'type': 'upstream_error'},
   502: {'status': 502, 'type': 'upstream_error'},
   503: {'status': 503, 'type': 'temporarily_unavailable'},
+  // 网关超时:保留 504(可重试语义),不再回退成 502,便于 IDE/客户端识别重试。
+  504: {'status': 504, 'type': 'upstream_error'},
 };
 
 /// 归一化后的 finishReason 语义(对齐 CLI 的 normalizeStopReason2 /

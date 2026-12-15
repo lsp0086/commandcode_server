@@ -6,6 +6,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:commandcode_server/core/cc_envelope.dart';
+import 'package:commandcode_server/core/cc_free_catalog.dart';
+import 'package:commandcode_server/core/cc_models.dart';
 import 'package:commandcode_server/core/cc_upstream.dart';
 import 'package:commandcode_server/core/key_pool.dart';
 import 'package:commandcode_server/core/log_store.dart';
@@ -13,10 +15,14 @@ import 'package:commandcode_server/core/proxy_server.dart';
 import 'package:test/test.dart';
 
 class FakeCc {
-  FakeCc({this.status, this.ndjson});
+  FakeCc({this.status, this.ndjson, this.statusByModel});
 
   int? status;
   final List<String>? ndjson;
+
+  /// 按 /alpha/generate 的 params.model 指定状态码(优先于 [status]),
+  /// 用于验证 CommandFree 429 自动换模型。
+  final Map<String, int>? statusByModel;
 
   late final HttpServer server;
   int requests = 0;
@@ -34,13 +40,27 @@ class FakeCc {
 
   Future<void> stop() async => await server.close(force: true);
 
+  static String _bodyModel(String body) {
+    try {
+      final json = jsonDecode(body);
+      final params = json is Map ? json['params'] : null;
+      return params is Map ? (params['model'] ?? '').toString() : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
   Future<void> _handle(HttpRequest req) async {
     final bodyBytes = await req.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+    final bodyText = utf8.decode(bodyBytes);
     requests++;
     paths.add(req.uri.path);
-    seenBodies.add(utf8.decode(bodyBytes));
+    seenBodies.add(bodyText);
     final res = req.response;
-    final s = status;
+    final perModel = statusByModel;
+    final s = perModel != null && req.uri.path == '/alpha/generate'
+        ? perModel[_bodyModel(bodyText)]
+        : status;
     if (s != null && s != 200) {
       res.statusCode = s;
       res.headers.contentType = ContentType.json;
@@ -68,7 +88,13 @@ class FakeCc {
   ];
 }
 
-Future<ProxyServer> startProxy(FakeCc fake, KeyPool pool, {Map<String, String>? virtualModels}) async {
+Future<ProxyServer> startProxy(
+  FakeCc fake,
+  KeyPool pool, {
+  Map<String, String>? virtualModels,
+  Map<String, List<String>>? switchOptionsByAlias,
+  Map<String, int>? switchActiveByAlias,
+}) async {
   final upstream = CcUpstream(
     pool: pool,
     device: DeviceProfile(),
@@ -86,6 +112,8 @@ Future<ProxyServer> startProxy(FakeCc fake, KeyPool pool, {Map<String, String>? 
     log: LogStore(),
     device: DeviceProfile(),
     virtualModels: virtualModels,
+    switchOptionsByAlias: switchOptionsByAlias,
+    switchActiveByAlias: switchActiveByAlias,
     modelsProvider: () async => upstream.fetchModels(pool.keys.isEmpty ? null : pool.keys.first.key),
   );
   await server.start();
@@ -592,6 +620,215 @@ void main() {
     expect(res.statusCode, 200);
     expect(fake2.seenBodies.last, contains('real/model-x'));
     expect(fake2.seenBodies.last, isNot(contains('"CommandCode"')));
+  });
+
+  test('CommandFree:上游 429 自动切换到其余候选并记录', () async {
+    // 只在 CommandFree 生效:第一个候选 429 后自动切到第二个候选重试,
+    // 成功时把虚拟模型指向 / 停靠下标 / 切换计数一并更新。
+    final fake2 = FakeCc(statusByModel: {
+      'free/model-a': 429,
+      'free/model-b': 200,
+    });
+    await fake2.start();
+    addTearDown(fake2.stop);
+    final pool2 = KeyPool();
+    pool2.add(KeyInfo('user_switch_key'));
+    final virtualModels = <String, String>{'CommandFree': 'free/model-a'};
+    final options = <String, List<String>>{
+      'CommandFree': ['free/model-a', 'free/model-b'],
+    };
+    final active = <String, int>{'CommandFree': 0};
+    final s2 = await startProxy(
+      fake2,
+      pool2,
+      virtualModels: virtualModels,
+      switchOptionsByAlias: options,
+      switchActiveByAlias: active,
+    );
+    addTearDown(s2.stop);
+    final c2 = HttpClient();
+    addTearDown(c2.close);
+
+    final res = await postJson(
+      c2,
+      Uri.parse('http://127.0.0.1:${s2.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'CommandFree',
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    await res.drain<void>();
+    expect(fake2.generateCount, 2, reason: '第一个候选 429 后才换模型重试');
+    expect(
+      fake2.seenBodies.where((b) => b.contains('free/model-b')).length,
+      1,
+    );
+    expect(virtualModels['CommandFree'], 'free/model-b');
+    expect(active['CommandFree'], 1);
+    expect(s2.stats()['requests']['modelSwitches'], 1);
+  });
+
+  test('CommandFree:候选模型全部 429 才向下游返回失败', () async {
+    final fake2 = FakeCc(statusByModel: {
+      'free/model-a': 429,
+      'free/model-b': 429,
+    });
+    await fake2.start();
+    addTearDown(fake2.stop);
+    final pool2 = KeyPool();
+    pool2.add(KeyInfo('user_switch_key'));
+    final s2 = await startProxy(
+      fake2,
+      pool2,
+      virtualModels: {'CommandFree': 'free/model-a'},
+      switchOptionsByAlias: {
+        'CommandFree': ['free/model-a', 'free/model-b'],
+      },
+      switchActiveByAlias: {'CommandFree': 0},
+    );
+    addTearDown(s2.stop);
+    final c2 = HttpClient();
+    addTearDown(c2.close);
+
+    final res = await postJson(
+      c2,
+      Uri.parse('http://127.0.0.1:${s2.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'CommandFree',
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 429);
+    final body = jsonDecode(
+      await res.transform(const Utf8Decoder()).join(),
+    ) as Map<String, dynamic>;
+    expect(body['error']['type'], 'rate_limit_error');
+    expect(fake2.generateCount, 2, reason: '两个候选各尝试一次后才失败');
+    expect(s2.stats()['requests']['modelSwitches'], 1);
+  });
+
+  test('模型记录:每天凌晨 12:00(00:00)重置计数', () async {
+    // 下一次重置时间点必须是本地次日 00:00
+    expect(
+      ProxyServer.nextMidnight(DateTime(2026, 12, 12, 23, 59, 30)),
+      DateTime(2026, 12, 13),
+    );
+    expect(
+      ProxyServer.nextMidnight(DateTime(2026, 12, 12, 0, 0)),
+      DateTime(2026, 12, 13),
+    );
+    // 重置后当日自动切换计数归零
+    server.modelSwitches = 3;
+    expect(server.stats()['requests']['modelSwitches'], 3);
+    server.resetModelRecords();
+    expect(server.stats()['requests']['modelSwitches'], 0);
+  });
+
+  test('模型下架兜底:配置的 free 模型消失后替换为其他 free', () {
+    final virtualModels = <String, String>{'CommandFree': 'meta/old:free'};
+    final options = <String, List<String>>{
+      'CommandFree': ['meta/old:free', 'xiaomi/mimo-v2.5'],
+    };
+    final active = <String, int>{'CommandFree': 0};
+    final changes = CcModels.reconcileMissingModels(
+      availableIds: ['meta/new:free', 'xiaomi/mimo-v2.5'],
+      virtualModels: virtualModels,
+      switchOptionsByAlias: options,
+      switchActiveByAlias: active,
+    );
+    expect(changes.length, 1);
+    expect(changes.first.alias, 'CommandFree');
+    expect(changes.first.from, 'meta/old:free');
+    expect(changes.first.to, 'meta/new:free');
+    expect(options['CommandFree'], ['meta/new:free', 'xiaomi/mimo-v2.5']);
+    expect(virtualModels['CommandFree'], 'meta/new:free');
+  });
+
+  test('模型下架兜底:CommandFree 的非 free 模型消失也换成 free', () {
+    final virtualModels = <String, String>{'CommandFree': 'old/paid'};
+    final options = <String, List<String>>{
+      'CommandFree': ['old/paid', 'xiaomi/mimo-v2.5'],
+    };
+    final active = <String, int>{'CommandFree': 0};
+    final changes = CcModels.reconcileMissingModels(
+      availableIds: ['meta/new:free', 'xiaomi/mimo-v2.5'],
+      virtualModels: virtualModels,
+      switchOptionsByAlias: options,
+      switchActiveByAlias: active,
+    );
+    expect(changes.length, 1);
+    expect(options['CommandFree']!.first, 'meta/new:free');
+    expect(virtualModels['CommandFree'], 'meta/new:free');
+  });
+
+  test('模型下架兜底:其他别名的非 free 模型保持原配置', () {
+    final virtualModels = <String, String>{'fast': 'old/paid'};
+    final options = <String, List<String>>{
+      'fast': ['old/paid', 'new/paid'],
+    };
+    final changes = CcModels.reconcileMissingModels(
+      availableIds: ['new/paid', 'meta/new:free'],
+      virtualModels: virtualModels,
+      switchOptionsByAlias: options,
+      switchActiveByAlias: {'fast': 0},
+    );
+    expect(changes, isEmpty);
+    expect(options['fast'], ['old/paid', 'new/paid']);
+    expect(virtualModels['fast'], 'old/paid');
+  });
+
+  test('模型下架兜底:单目标别名指向的 free 模型下架也能替换', () {
+    final virtualModels = <String, String>{'my-free': 'meta/old:free'};
+    final changes = CcModels.reconcileMissingModels(
+      availableIds: ['meta/new:free'],
+      virtualModels: virtualModels,
+      switchOptionsByAlias: <String, List<String>>{},
+      switchActiveByAlias: <String, int>{},
+    );
+    expect(changes.length, 1);
+    expect(virtualModels['my-free'], 'meta/new:free');
+    expect(CcFreeCatalog.isFree('meta/new:free'), true);
+    expect(CcFreeCatalog.isFree('deepseek/deepseek-v4-flash'), false);
+  });
+
+  test('free 判定:官方 Free 目录里的模型即使 id 不带 free 也算 free', () {
+    // Provider API 不回传价格,free 模型以 docs/plans/go 页面解析结果为准:
+    // subquadratic/subq-savant-1.4 这类 free 模型 id 里没有 free 字样
+    expect(CcFreeCatalog.isFree('subquadratic/subq-savant-1.4'), true);
+    expect(CcFreeCatalog.isFree('meta/muse-ember-1.1:free'), true);
+    expect(CcFreeCatalog.isFree('subquadratic/subq-other-1.4'), false);
+    // 归一化兼容官方页面 slug 与 Provider id 两种写法
+    expect(CcFreeCatalog.modelKey('meta/muse-ember-1.1:free'), 'museember11');
+    expect(CcFreeCatalog.modelKey('muse-ember-1-1-free'), 'museember11');
+  });
+
+  test('模型下架兜底:多个 free 候选时优先上下文最长的', () {
+    final virtualModels = <String, String>{'CommandFree': 'meta/old:free'};
+    final options = <String, List<String>>{
+      'CommandFree': ['meta/old:free'],
+    };
+    final active = <String, int>{'CommandFree': 0};
+    final changes = CcModels.reconcileMissingModels(
+      // 短上下文 free(256K/262K)排在前面,长上下文(4.2M/1M)在后,
+      // 替换时应挑上下文最长的,避免长对话触发上游上下文超限
+      availableIds: [
+        'inference/glyph-cluster:free', // 256K
+        'flint/flint-v1.1:free', // 262K
+        'meta/muse-ember-1.1:free', // 1M
+        'subquadratic/subq-savant-1.4', // 4.2M(free 但 id 不带 free)
+      ],
+      virtualModels: virtualModels,
+      switchOptionsByAlias: options,
+      switchActiveByAlias: active,
+    );
+    expect(changes.length, 1);
+    expect(changes.first.to, 'subquadratic/subq-savant-1.4');
+    expect(virtualModels['CommandFree'], 'subquadratic/subq-savant-1.4');
   });
 
   test('messages:Anthropic 非流式响应', () async {

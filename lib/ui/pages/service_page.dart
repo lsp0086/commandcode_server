@@ -194,6 +194,12 @@ class _ServicePageState extends State<ServicePage> {
                     icon: Icons.replay,
                   ),
                   StatTile(
+                    label: '模型自动切换(429·今日)',
+                    value: '${(stats?['requests']['modelSwitches']) ?? 0}',
+                    color: AppTheme.warn,
+                    icon: Icons.swap_horiz,
+                  ),
+                  StatTile(
                     label: '流式请求',
                     value: '${(stats?['requests']['stream']) ?? 0}',
                     icon: Icons.stream_outlined,

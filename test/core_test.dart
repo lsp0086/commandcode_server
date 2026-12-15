@@ -4,6 +4,7 @@ import 'package:commandcode_server/core/cc_convert.dart';
 import 'package:commandcode_server/core/cc_envelope.dart';
 import 'package:commandcode_server/core/cc_errors.dart';
 import 'package:commandcode_server/core/cc_fingerprint.dart';
+import 'package:commandcode_server/core/cc_free_catalog.dart';
 import 'package:commandcode_server/core/key_pool.dart';
 import 'package:test/test.dart';
 
@@ -416,6 +417,54 @@ void main() {
         'previous_response_id': 'resp_x',
       });
       expect(out['messages'], hasLength(1));
+    });
+  });
+
+  group('官方 Free 目录解析', () {
+    test('从页面 HTML 解析 Free 行与 Context 列', () {
+      // 结构取自 docs/plans/go:第二列是上下文窗口,Free 徽标是模型
+      // 单元格里文本为 Free 的链接;没有 Free 徽标的行不收录。
+      const html = '''
+        <table><tbody>
+        <tr><td><a href="/models/muse-ember-1-1-free">Muse Ember 1.1</a><a href="https://commandcode.ai/docs/resources/pricing-limits#muse-ember-1-1-free">Free</a></td><td>1M</td><td>—</td></tr>
+        <tr><td><a href="/models/subq-savant-1-4-free">SubQ Savant 1.4</a><a href="https://commandcode.ai/docs/resources/pricing-limits#subq-savant-1-4-free">Free</a></td><td>4.2M</td><td>—</td></tr>
+        <tr><td><a href="/models/flint-v1-1-free">Flint 1.1</a><a href="https://commandcode.ai/docs/resources/pricing-limits#flint-free">Free</a></td><td>262K</td><td>—</td></tr>
+        <tr><td><a href="/models/gpt-6-luna">GPT-6 Luna</a></td><td>1.1M</td><td>—</td></tr>
+        </tbody></table>
+      ''';
+      final entries = CcFreeCatalog.parseHtml(html);
+      expect(entries.length, 3, reason: '无 Free 徽标的行不收录');
+      expect(entries.map((e) => e.contextK).toList(), [1000, 4200, 262]);
+      final keys = entries.expand((e) => e.keys).toSet();
+      expect(
+        keys,
+        containsAll(['museember11', 'subqsavant14', 'flintv11', 'flint11']),
+      );
+    });
+
+    test('未标注 FREE 徽标的行即使价格显示 Free 也不算', () {
+      // 用户要求:价格列出现 Free(划线价/活动价)但没有官方 FREE 徽标的
+      // 行属于虚假免费,不能确认。徽标必须是模型名单元格里指向
+      // pricing-limits 的 Free 链接。
+      const html = '''
+        <table><tbody>
+        <tr><td><a href="/models/fake-free">Fake Free</a></td><td>1M</td><td>Free</td><td>Free</td></tr>
+        <tr><td><a href="/models/price-only">Price Only</a></td><td>1M</td><td><a href="#free-deal">Free</a></td><td>Free</td></tr>
+        <tr><td><a href="/models/linked-free">Linked Free</a><a href="#free-deal">Free</a></td><td>1M</td><td>Free</td></tr>
+        <tr><td><a href="/models/crux-alpha-free">Crux Alpha</a><a href="https://commandcode.ai/docs/resources/pricing-limits#crux-alpha-free">Free</a></td><td>1M</td><td>Free</td></tr>
+        </tbody></table>
+      ''';
+      final entries = CcFreeCatalog.parseHtml(html);
+      expect(entries.length, 1, reason: '只有带官方 FREE 徽标的行才收录');
+      expect(entries.single.keys, contains('cruxalpha'));
+      expect(entries.single.contextK, 1000);
+    });
+
+    test('Context 列换算成 K tokens', () {
+      expect(CcFreeCatalog.parseContextK('1M'), 1000);
+      expect(CcFreeCatalog.parseContextK('4.2M'), 4200);
+      expect(CcFreeCatalog.parseContextK('256K'), 256);
+      expect(CcFreeCatalog.parseContextK('—'), null);
     });
   });
 

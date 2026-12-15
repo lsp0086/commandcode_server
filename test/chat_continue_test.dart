@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:commandcode_server/core/cc_envelope.dart';
+import 'package:commandcode_server/core/cc_errors.dart';
 import 'package:commandcode_server/core/cc_upstream.dart';
 import 'package:commandcode_server/core/key_pool.dart';
 import 'package:commandcode_server/core/log_store.dart';
@@ -148,6 +149,30 @@ const auditNotDoneTurn = [
   '{"type":"start"}',
   '{"type":"text-delta","text":"结论:未完成\\n还缺 UI 截图验证"}',
   '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":80,"outputTokens":12}}',
+];
+
+/// 部分结束:模型在任务中途输出撞满 max_tokens(finishReason=length)、零工具调用。
+const lengthTruncatedTurn = [
+  '{"type":"start"}',
+  '{"type":"start-step"}',
+  '{"type":"text-start"}',
+  '{"type":"text-delta","text":"正在深挖根因,已经查到第三条提级链,继续追踪"}',
+  '{"type":"text-end"}',
+  '{"type":"finish-step","finishReason":"length"}',
+  '{"type":"finish","finishReason":"length","totalUsage":{"inputTokens":8000,"outputTokens":16000}}',
+];
+
+/// 流内网关错误:上游已回 200、吐了部分内容后发 <504> 错误事件,无 finish。
+const error504Turn = [
+  '{"type":"start"}',
+  '{"type":"text-delta","text":"partial output before gateway timeout"}',
+  '{"type":"error","error":{"message":"<504> gateway timeout","statusCode":504}}',
+];
+
+/// 流内网关错误且零输出:上游已回 200 后直接报 502,没有任何文本/工具输出。
+const error502EmptyTurn = [
+  '{"type":"start"}',
+  '{"type":"error","error":{"message":"<502> Failed after 3 attempts. Last error: Service temporarily unavailable.","statusCode":502}}',
 ];
 
 Future<ProxyServer> startProxy(
@@ -554,5 +579,118 @@ void main() {
       await server.stop();
       await fake.stop();
     }
+  });
+
+  test('部分结束(length 截断)被接管:扣住 finish 并自动续跑拼接', () async {
+    // 上游在任务中途输出撞满 max_tokens(finishReason=length)、零工具调用。
+    // 旧逻辑把它当成功直接 finish_reason=length + [DONE] 收尾,任务提前停止;
+    // 现在代理扣住该 finish,自动续跑一次并把后续工具调用并入同一响应。
+    final fake = SequencedFakeCc([lengthTruncatedTurn, toolCallTurn]);
+    await fake.start();
+    final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
+    final server = await startProxy(fake, pool); // autoContinueStream: false
+    try {
+      final sse = await chatStream(
+        server,
+        bodyWith([
+          {'role': 'user', 'content': '继续推进任务'},
+        ]),
+      );
+      expect(fake.generateCount, 2, reason: '截断回合应自动续跑一次');
+      expect(sse, contains('正在深挖根因'));
+      expect(sse, contains('"tool_calls"'));
+      expect(sse, contains('"finish_reason":"tool_calls"'));
+      expect(sse, isNot(contains('"finish_reason":"length"')),
+          reason: '被接管的 length finish 不应直接下发给客户端');
+      expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
+      expect(fake.seenBodies.last, contains('请继续执行'));
+    } finally {
+      await server.stop();
+      await fake.stop();
+    }
+  });
+
+  test('流内 504 错误自动续跑重试,不再只弹假审批/报错', () async {
+    // 上游已回 200 并吐了部分内容,随后在流内发 <504> 错误事件(网关超时)。
+    // 旧逻辑直接走假审批/报错;现在先自动续跑重试,成功则无缝拼接、不弹审批。
+    final fake = SequencedFakeCc([error504Turn, toolCallTurn]);
+    await fake.start();
+    final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
+    final server = await startProxy(fake, pool);
+    try {
+      final sse = await chatStream(
+        server,
+        bodyWith([
+          {'role': 'user', 'content': '继续推进任务'},
+        ]),
+      );
+      expect(fake.generateCount, 2, reason: '流内 504 应触发一次自动续跑重试');
+      expect(sse, contains('partial output before gateway timeout'));
+      expect(sse, contains('"tool_calls"'));
+      expect(sse, contains('"finish_reason":"tool_calls"'));
+      expect(sse, isNot(contains('AskUserQuestion')),
+          reason: '续跑成功不应下发假审批');
+      expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
+      expect(fake.seenBodies.last, contains('请继续执行'));
+    } finally {
+      await server.stop();
+      await fake.stop();
+    }
+  });
+
+  test('流内 502 且零输出:不再伪装成空 stop,直接降级假审批', () async {
+    // 上游免费模型服务不可用:200 后流内直接报 502,零 token 输出。
+    // 旧逻辑:2 次续跑 + 3 轮审计全部失败后,「审计无法判定」被当成
+    // 「已完成」,给 IDE 写一个空 stop,服务故障被伪装成正常收尾。
+    // 现在零输出中断不再空转审计,直接降级为假审批。
+    final fake = SequencedFakeCc([
+      error502EmptyTurn,
+      error502EmptyTurn,
+      error502EmptyTurn,
+    ]);
+    await fake.start();
+    final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
+    final server = await startProxy(fake, pool, autoContinueStream: true);
+    try {
+      final sse = await chatStream(
+        server,
+        bodyWithAsk([
+          {'role': 'user', 'content': '继续推进任务'},
+        ]),
+      );
+      expect(fake.generateCount, 2, reason: '1 次正文 + 1 次续跑,不再空转 3 轮审计');
+      expect(
+        fake.seenBodies.where((b) => b.contains('综合审计')).length,
+        0,
+        reason: '零输出没有可审计的内容',
+      );
+      expect(sse, contains('AskUserQuestion'));
+      expect(sse, contains('"finish_reason":"tool_calls"'));
+      expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
+    } finally {
+      await server.stop();
+      await fake.stop();
+    }
+  });
+
+  test('504 映射为可重试上游错误,流内错误保留 reportedStatus', () {
+    final mapped = mapCcError(504, '{"error":{"message":"gw timeout"}}');
+    expect(mapped.status, 504);
+    expect(mapped.body['error']['type'], 'upstream_error');
+
+    final parsed = mapCcEventError({
+      'type': 'error',
+      'error': {'message': '<504> gateway timeout', 'statusCode': 504},
+    });
+    expect(parsed.reportedStatus, 504);
+    expect(
+      isRetryableStreamUpstreamError({
+        'status': parsed.status,
+        'reportedStatus': parsed.reportedStatus,
+      }),
+      isTrue,
+    );
+    // 429 不在流内立即续跑(退避/换 Key 由上游转发层处理)。
+    expect(isRetryableStreamUpstreamError({'status': 429}), isFalse);
   });
 }

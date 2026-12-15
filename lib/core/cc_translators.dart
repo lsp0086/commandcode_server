@@ -89,6 +89,25 @@ class OpenAiSseTranslator {
   /// 自动续流审计用:本回合正文(最多前 6000 字,审计只看结论不需要全文)。
   String get auditText => _fullText.toString();
   bool get finishedWithStop => _sawFinish && _finishReason == 'stop';
+
+  /// 部分结束:上游以 length(输出撞 max_tokens 被截断)或 pause_turn(主动暂停
+  /// 长回合)收尾,且本回合没有可让客户端继续执行的工具调用。这类 finish 不能
+  /// 当成功直接透传给 IDE(否则任务在中途被当成正常结束),代理要扣住并接管。
+  bool get isPartialEnd {
+    if (!_sawFinish || _toolCallIndex > 0) return false;
+    return _finishReason == 'length' || _finishReason == 'pause_turn';
+  }
+
+  /// finish 块是否应先扣住、等代理决策(续跑/审计/假审批)后再写:
+  /// 正常 stop(零工具调用)与部分结束(length/pause_turn)都需要接管;
+  /// tool_calls 等客户端可直接驱动的正常回合不扣。
+  bool get isHoldableFinish {
+    if (!_sawFinish || _toolCallIndex > 0) return false;
+    return _finishReason == 'stop' ||
+        _finishReason == 'length' ||
+        _finishReason == 'pause_turn';
+  }
+
   String get reasoningPreview => _reasoningPreview.length > 120
       ? '${_reasoningPreview.toString().substring(0, 120)}…'
       : _reasoningPreview.toString();
@@ -320,7 +339,14 @@ class OpenAiSseTranslator {
   static Map<String, dynamic> _eventErrorToMap(
     ({int status, String? code, int? reportedStatus, Map<String, dynamic> body}) e,
   ) {
-    return {'status': e.status, 'code': e.code, 'body': e.body};
+    return {
+      'status': e.status,
+      'code': e.code,
+      // 上游原始状态码(如流内 <504> / statusCode),映射后可能被折成 502,
+      // 保留原值供代理判定「该错误是否值得自动续跑重试」。
+      if (e.reportedStatus != null) 'reportedStatus': e.reportedStatus,
+      'body': e.body,
+    };
   }
 }
 

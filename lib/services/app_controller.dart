@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../core/cc_envelope.dart';
+import '../core/cc_free_catalog.dart';
 import '../core/cc_models.dart';
 import '../core/cc_upstream.dart';
 import '../core/config_store.dart';
@@ -87,6 +88,14 @@ class AppController extends ChangeNotifier {
       autoContinueStream: config.autoContinueStream,
       cliMode: config.cliMode,
       virtualModels: config.virtualModels,
+      // CommandFree 遇 429 自动换模型:候选表 / 停靠下标与配置共享引用,
+      // 切换后立即持久化并刷新界面
+      switchOptionsByAlias: config.switchOptionsByAlias,
+      switchActiveByAlias: config.switchActiveByAlias,
+      onModelSwitched: (alias, from, to) {
+        unawaited(config.save());
+        notifyListeners();
+      },
     );
 
     log.info('commandcode_server 初始化完成 (协议版本 ${CcDefaults.protocolVersion})');
@@ -121,6 +130,37 @@ class AppController extends ChangeNotifier {
   Future<List<CcModel>> _fetchModels() async {
     final key = pool.keys.isNotEmpty ? pool.keys.first.key : null;
     final result = await upstream.fetchModels(key);
+    // free 判定 / 上下文排序以官方 Free 页面为准(运行时抓取,6 小时缓存);
+    // 抓取失败沿用上次目录或退回内置兜底,不影响模型列表本身。
+    final catalog = await upstream.refreshFreeCatalog();
+    if (catalog.fetched) {
+      if (catalog.ok) {
+        log.info('官方 Free 目录已更新:${CcFreeCatalog.entries.length} 个免费模型');
+      } else if (CcFreeCatalog.fromPage) {
+        log.warn('官方 Free 目录刷新失败,沿用上次获取的目录');
+      } else {
+        log.warn('官方 Free 目录抓取失败,使用内置兜底目录');
+      }
+    }
+    // 只在拿到真实动态列表时做下架兜底:第一天配置的模型第二天被上游下架
+    // (free 模型轮换尤其常见)时,自动替换成列表里的其他 free 模型。
+    if (upstream.lastModelsFetchDynamic) {
+      final changes = CcModels.reconcileMissingModels(
+        availableIds: result.map((m) => m.id),
+        virtualModels: config.virtualModels,
+        switchOptionsByAlias: config.switchOptionsByAlias,
+        switchActiveByAlias: config.switchActiveByAlias,
+        commandFreeAlias: ProxyServer.commandFreeAlias,
+      );
+      if (changes.isNotEmpty) {
+        for (final c in changes) {
+          log.warn('模型下架兜底:${c.alias} 的 ${c.from} 已不在最新列表,'
+              '自动替换为 ${c.to}');
+        }
+        await config.save();
+        notifyListeners();
+      }
+    }
     return result;
   }
 

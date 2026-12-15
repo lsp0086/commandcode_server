@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'cc_envelope.dart';
 import 'cc_fingerprint.dart';
+import 'cc_free_catalog.dart';
 import 'cc_models.dart';
 import 'key_pool.dart';
 
@@ -365,10 +366,21 @@ class CcUpstream {
           .map((b) => b.toRadixString(16).padLeft(2, '0'))
           .join();
 
+  // ── 官方 Free 模型目录 ────────────────────────────
+
+  /// 抓取 docs/plans/go 页面刷新 Free 目录(6 小时缓存)。
+  /// free 判定与上下文排序以该页面为准;抓取失败保留上次目录或内置兜底。
+  Future<({bool ok, bool fetched})> refreshFreeCatalog({bool force = false}) =>
+      CcFreeCatalog.refresh(client: _client, force: force);
+
   // ── 动态模型列表 ──────────────────────────────────
 
   Map<String, dynamic>? _dynamicModels; // {fetchedAt, models:[{id,name}]}
   DateTime? _modelsLastFetch;
+
+  /// 最近一次 [fetchModels] 是否来自 Provider API(而不是硬编码兜底列表)。
+  /// 只有动态列表可信时才做「已下架模型」的自动替换。
+  bool lastModelsFetchDynamic = false;
 
   /// 优先从 Provider API 拉取(5min 缓存),失败回退硬编码列表。
   Future<List<CcModel>> fetchModels(String? apiKey) async {
@@ -377,6 +389,7 @@ class CcUpstream {
     if (_dynamicModels != null &&
         lastFetch != null &&
         now.difference(lastFetch).inMilliseconds < CcModels.cacheMs) {
+      lastModelsFetchDynamic = true;
       return _decodeModels(_dynamicModels!);
     }
     if (apiKey != null && apiKey.isNotEmpty) {
@@ -403,6 +416,7 @@ class CcUpstream {
               'models': models,
             };
             _modelsLastFetch = now;
+            lastModelsFetchDynamic = true;
             return _decodeModels(_dynamicModels!);
           }
         }
@@ -410,6 +424,7 @@ class CcUpstream {
         // 拉取失败:回退硬编码列表
       }
     }
+    lastModelsFetchDynamic = false;
     return CcModels.fallback;
   }
 

@@ -99,6 +99,17 @@ class _ClientGoneAbort implements Exception {
   const _ClientGoneAbort();
 }
 
+/// 流内上游错误是否值得「自动续跑重试」:网关/服务端临时故障
+/// (500/502/503/504,含流内 `<NNN>` 状态与映射后的 status)。
+/// 429 限流与 4xx 不在此列——换 Key/退避已在上游转发层处理,
+/// 流内立即重发大概率再吃一次限流。
+bool isRetryableStreamUpstreamError(Map<String, dynamic>? err) {
+  if (err == null) return false;
+  bool retryable(dynamic s) =>
+      s is int && (s == 500 || s == 502 || s == 503 || s == 504);
+  return retryable(err['status']) || retryable(err['reportedStatus']);
+}
+
 /// 本地代理服务:对外固定地址 + 固定 API Key,对内轮换 Command Code Key 重试。
 /// 对外开放 OpenAI Chat Completions / Anthropic Messages / OpenAI Responses
 /// 三个端点(协议转换完整复刻 commandcode-proxy 的 Node 版)。
@@ -120,9 +131,14 @@ class ProxyServer {
     this.autoContinueStream = false,
     this.cliMode = CcDefaults.cliMode,
     Map<String, String>? virtualModels,
+    Map<String, List<String>>? switchOptionsByAlias,
+    Map<String, int>? switchActiveByAlias,
+    this.onModelSwitched,
   }) : _gate = RequestGate(maxConcurrentRequests.clamp(1, 2000)),
        _maxConcurrentRequests = maxConcurrentRequests.clamp(1, 2000),
-       virtualModels = virtualModels ?? <String, String>{};
+       virtualModels = virtualModels ?? <String, String>{},
+       switchOptionsByAlias = switchOptionsByAlias ?? <String, List<String>>{},
+       switchActiveByAlias = switchActiveByAlias ?? <String, int>{};
 
   String host;
   int port;
@@ -140,6 +156,18 @@ class ProxyServer {
 
   /// 虚拟模型表(别名 → 真实模型),引用传入,界面改动即时生效。
   final Map<String, String> virtualModels;
+
+  /// 各别名的切换候选与当前停靠下标(与 AppConfig 共享引用,
+  /// 供 CommandFree 遇到 429 时自动换模型使用)。
+  final Map<String, List<String>> switchOptionsByAlias;
+  final Map<String, int> switchActiveByAlias;
+
+  /// 自动切换模型后的回调(AppController 用它把新指向持久化 + 刷新界面)。
+  void Function(String alias, String from, String to)? onModelSwitched;
+
+  /// 仅该别名启用「上游 429 → 在候选模型间自动切换重试」。
+  /// 其他别名 / 真实模型保持原有失败语义。
+  static const String commandFreeAlias = 'CommandFree';
 
   final RequestGate _gate;
   int _overloadRejected = 0;
@@ -200,6 +228,14 @@ class ProxyServer {
   int streamRequests = 0;
   int keepaliveSent = 0;
 
+  /// CommandFree 因上游 429 自动切换模型的累计次数(记录用,见 stats)。
+  int modelSwitches = 0;
+
+  /// 模型记录每日 00:00 重置:定时器 + 上次重置的本地日期
+  /// (停机跨天时,下次启动按日期补一次重置)。
+  Timer? _modelRecordResetTimer;
+  DateTime? _modelRecordResetAt;
+
   Future<void> start() async {
     if (_server != null) return;
     _server = await HttpServer.bind(host, port, shared: false);
@@ -207,6 +243,9 @@ class ProxyServer {
     // 下一次请求可能正好撞上服务端刚关闭的 keep-alive 连接而表现为断流。
     _server!.idleTimeout = const Duration(minutes: 10);
     uptime.start();
+    // 模型记录每天凌晨 12:00(本地 00:00)重置
+    _maybeResetModelRecordsForToday();
+    _scheduleModelRecordReset();
     log.success('代理服务已启动: http://$host:$boundPort/v1  (固定 Key 已启用)');
     _server!.listen(_handle, onError: (e) => log.error('服务错误: $e'));
   }
@@ -216,8 +255,46 @@ class ProxyServer {
     if (s == null) return;
     _server = null;
     uptime.stop();
+    _modelRecordResetTimer?.cancel();
+    _modelRecordResetTimer = null;
     await s.close(force: true);
     log.info('代理服务已停止');
+  }
+
+  /// 重置模型记录(自动切换计数归零);每日 00:00 自动调用。
+  void resetModelRecords() {
+    _modelRecordResetAt = DateTime.now();
+    final had = modelSwitches;
+    modelSwitches = 0;
+    if (had > 0) {
+      log.info('模型记录已重置(每日 00:00):上次累计自动切换 $had 次');
+    }
+  }
+
+  /// 启动时补重置:上次重置不是今天就先归零,避免停机跨天留下昨日记录。
+  void _maybeResetModelRecordsForToday() {
+    final now = DateTime.now();
+    final last = _modelRecordResetAt;
+    if (last != null &&
+        last.year == now.year &&
+        last.month == now.month &&
+        last.day == now.day) {
+      return;
+    }
+    resetModelRecords();
+  }
+
+  /// 本地时间下一个 00:00(凌晨 12:00)。
+  static DateTime nextMidnight(DateTime from) =>
+      DateTime(from.year, from.month, from.day + 1);
+
+  void _scheduleModelRecordReset() {
+    _modelRecordResetTimer?.cancel();
+    final now = DateTime.now();
+    _modelRecordResetTimer = Timer(nextMidnight(now).difference(now), () {
+      resetModelRecords();
+      _scheduleModelRecordReset();
+    });
   }
 
   String get address => 'http://$host:$boundPort/v1';
@@ -427,6 +504,88 @@ class ProxyServer {
   bool _acceptsSse(HttpRequest req) {
     final accept = req.headers.value(HttpHeaders.acceptHeader) ?? '';
     return accept.contains('text/event-stream');
+  }
+
+  // ── CommandFree 429 自动换模型 ───────────────────
+  //
+  // 仅对 [commandFreeAlias](CommandFree)生效:
+  //   · 上游返回 429 时,在当前别名已设定的候选模型(界面里的 A/B/...)之间
+  //     依次切换,每次都把新指向写回 virtualModels / 停靠下标(界面即时可见),
+  //     并写日志 + 累计 modelSwitches 作为记录;
+  //   · 每个候选最多尝试一次;候选全部 429 或切换次数达到上游重试上限后,
+  //     把最后一次 429 结果原样交给调用方(即向下游返回失败);
+  //   · 其他别名与真实模型不走该逻辑,保持原有失败语义。
+
+  /// 带 CommandFree 429 自动换模型的转发。
+  Future<UpstreamResult> _forwardWithModelFallback({
+    required String? alias,
+    required Map<String, dynamic> ccBody,
+    required String sessionId,
+    Map<String, String> incomingHeaders = const {},
+  }) async {
+    var result = await upstream.forwardGenerate(
+      ccBody: ccBody,
+      sessionId: sessionId,
+      incomingHeaders: incomingHeaders,
+    );
+    // 只对 CommandFree 生效;429 之外(含成功)保持原样
+    if (alias == null || alias != commandFreeAlias || result.status != 429) {
+      return result;
+    }
+    final options = switchOptionsByAlias[alias] ?? const <String>[];
+    final params = ccBody['params'];
+    if (options.length < 2 || params is! Map) {
+      // 没有可切换的候选,按原失败返回
+      return result;
+    }
+
+    final tried = <String>{};
+    final current = (params['model'] ?? '').toString();
+    if (current.isNotEmpty) tried.add(current);
+
+    var switches = 0;
+    // 尝试次数上限:候选数量与上游重试上限取小
+    final maxSwitches = options.length < upstream.maxAttempts
+        ? options.length
+        : upstream.maxAttempts;
+    while (result.status == 429 && switches < maxSwitches) {
+      final candidate = _nextFallbackCandidate(alias, tried);
+      if (candidate == null) break;
+      final from = (params['model'] ?? '').toString();
+      params['model'] = candidate;
+      virtualModels[alias] = candidate;
+      tried.add(candidate);
+      switches++;
+      modelSwitches++;
+      log.warn('$alias 上游 429,自动切换模型:$from → $candidate');
+      onModelSwitched?.call(alias, from, candidate);
+      result = await upstream.forwardGenerate(
+        ccBody: ccBody,
+        sessionId: sessionId,
+        incomingHeaders: incomingHeaders,
+      );
+    }
+    if (result.status == 429) {
+      log.error('$alias 候选模型均返回 429(已尝试 ${tried.join(' / ')}),'
+          '达到重试上限,向下游返回失败');
+    }
+    return result;
+  }
+
+  /// 从候选列表挑一个尚未尝试的模型,并推进停靠下标。
+  String? _nextFallbackCandidate(String alias, Set<String> tried) {
+    final options = switchOptionsByAlias[alias];
+    if (options == null || options.isEmpty) return null;
+    var start = switchActiveByAlias[alias] ?? 0;
+    if (start < 0 || start >= options.length) start = 0;
+    for (var step = 1; step <= options.length; step++) {
+      final idx = (start + step) % options.length;
+      final candidate = options[idx];
+      if (candidate.isEmpty || tried.contains(candidate)) continue;
+      switchActiveByAlias[alias] = idx;
+      return candidate;
+    }
+    return null;
   }
 
   /// 上游 NDJSON 行泵:按行回调(可异步,便于 await 写回客户端)。
@@ -688,6 +847,9 @@ class ProxyServer {
       return null;
     }
     final buf = StringBuffer();
+    // 审计回合本身也可能被上游打回(典型:免费模型服务不可用,200 后流内报错)。
+    // 这种情况要单独记日志,不能和「审计答非所问」混在一起。
+    String? streamError;
     try {
       await pumpLines(
         result.response!,
@@ -700,6 +862,13 @@ class ProxyServer {
             if (decoded is! Map<String, dynamic>) return;
             event = decoded;
           } catch (_) {
+            return;
+          }
+          if (event['type'] == 'error') {
+            final mapped = mapCcEventError(event);
+            final err = mapped.body['error'];
+            streamError =
+                '${mapped.status} ${err is Map ? err['message'] : ''}'.trim();
             return;
           }
           if (event['type'] != 'text-delta') return;
@@ -723,6 +892,9 @@ class ProxyServer {
     // 先判「未完成」:像「未完成,请继续」这类回答里也含「完成」二字。
     if (verdict.contains('未完成')) return false;
     if (verdict.contains('已完成')) return true;
+    if (streamError != null) {
+      log.warn('自动续流审计第 $round/3 轮上游流内错误: $streamError');
+    }
     return null;
   }
 
@@ -881,7 +1053,8 @@ class ProxyServer {
         'body=${rewrite.bytes.length}B '
         'keys=${openaiReq.keys.join(',')}');
 
-    final result = await upstream.forwardGenerate(
+    final result = await _forwardWithModelFallback(
+      alias: rewrite.alias,
       ccBody: ccBody,
       sessionId: sessionId,
       incomingHeaders: headers,
@@ -910,8 +1083,11 @@ class ProxyServer {
         messages is List && messages.isNotEmpty && messages.last is Map
         ? (messages.last as Map)['role']?.toString()
         : null;
-    // 自动续流下审计判未完成也要能续跑,所以不再要求最后一条必须是工具结果。
-    if (isStream && toolCount > 0 && (lastRole == 'tool' || autoContinueStream)) {
+    // 续跑闭包对所有带工具的流式回合可用:既服务旧的「纯叙述自动续跑」
+    // (其额外触发条件 lastRole==tool/autoContinueStream 在 _chatStream 内保留,
+    //  避免普通提问的短叙述被自动续跑),也服务部分结束(length/pause_turn)与
+    //  流内 504/超时/断连后的自动续跑重试。
+    if (isStream && toolCount > 0) {
       continueGenerate = () async {
         final retryReq = Map<String, dynamic>.from(openaiReq);
         retryReq['messages'] = List<dynamic>.from(messages as List)
@@ -995,6 +1171,7 @@ class ProxyServer {
         loopRetry: loopRetry,
         askTool: askTool,
         auditTask: auditTask,
+        lastRole: lastRole,
       );
     } else {
       await _chatNonStream(res, result, model, completionId, created);
@@ -1010,6 +1187,7 @@ class ProxyServer {
     Future<UpstreamResult?> Function()? continueGenerate,
     Future<UpstreamResult?> Function(String detail, String excerpt)? loopRetry,
     String? askTool,
+    String? lastRole,
     Future<bool?> Function(String turnText, int round, bool Function()? clientGone)?
     auditTask,
   }) async {
@@ -1077,9 +1255,7 @@ class ProxyServer {
             final events = cont.parseLine(line);
             if (events == null || events.isEmpty) return;
             // 只叙述、零工具调用、finish=stop:先扣住,等审计判定后再决定写法。
-            if (line.contains('"type":"finish"') &&
-                cont.finishedWithStop &&
-                cont.toolCallCount == 0) {
+            if (line.contains('"type":"finish"') && cont.isHoldableFinish) {
               contHeld = events;
               return;
             }
@@ -1094,6 +1270,14 @@ class ProxyServer {
         );
       } on _ClientGoneAbort {
         log.info('自动续流续跑中止:客户端已断开');
+        return null;
+      } on TimeoutException catch (e) {
+        log.warn('自动续流续跑读取超时: $e');
+        return null;
+      } catch (e) {
+        // 续跑回合的网络中断 / 循环 LoopBreak 等都按「续跑失败」处理,
+        // 返回 null 交调用方降级到审计/假审批,不把异常抛进外层 catch 造成重复收尾。
+        log.warn('自动续流续跑读取失败: $e');
         return null;
       }
       if (writer.clientGone) return null;
@@ -1126,6 +1310,9 @@ class ProxyServer {
       var held = finishEvents;
       while (true) {
         var done = true;
+        // 是否至少有一轮给出明确结论。三轮全「无法判定」时不能盲目当成已完成,
+        // 否则上游服务故障被伪装成一个空的正常收尾。
+        var judged = false;
         for (var round = 1; round <= 3; round++) {
           if (!await confirmClientAlive()) {
             log.info('自动续流审计第 $round/3 轮前心跳失败:客户端已断开,停止审计');
@@ -1149,10 +1336,18 @@ class ProxyServer {
           if (verdict == null) {
             log.warn('自动续流审计第 $round/3 轮未给出明确结论,按已完成处理');
           } else {
+            judged = true;
             log.info('自动续流审计第 $round/3 轮判定已完成');
           }
         }
         if (done) {
+          // 三轮都「无法判定」且本回合没有任何可用输出(典型:上游服务不可用,
+          // 审计请求同样被打回):这不是「已完成」,合成一个空 stop 会让客户端
+          // 把服务故障当成正常收尾。交回调用方降级到假审批/报错路径。
+          if (!judged && held == null && text.trim().isEmpty) {
+            log.warn('自动续流审计全部无法判定且本回合无输出,不再按已完成收尾');
+            return null;
+          }
           // 静默收尾:有扣留的 finish 块就原样写回(保留 usage),否则补一个 stop。
           if (held != null) {
             await writeOut(held.join());
@@ -1250,7 +1445,7 @@ class ProxyServer {
         } else {
           await writeOut(
             tailEvents.join().replaceAll(
-              '"finish_reason":"stop"',
+              RegExp(r'"finish_reason":"(?:stop|length|pause_turn|content_filter)"'),
               '"finish_reason":"tool_calls"',
             ),
           );
@@ -1262,8 +1457,12 @@ class ProxyServer {
     }
 
     Future<bool> emitInterruptAsk(String reason) async {
+      // 本回合没有任何输出就中断(典型:上游服务暂不可用,流内直接报错):
+      // 没有内容可审计,再问 3 轮多半同样被打回,只会拖慢收尾。直接走
+      // 假审批/报错路径,把故障如实反馈给 IDE。
+      final nothingToAudit = !translator.hasOutput && heldFinishEvents == null;
       // 自动续流:中断也走审计——审计判未完成时还能靠续跑把这一回合救回来。
-      if (auditTask != null) {
+      if (auditTask != null && !nothingToAudit) {
         if (!await confirmClientAlive()) {
           log.info('流中断($reason):客户端已断开,不再审计');
           return true;
@@ -1274,6 +1473,9 @@ class ProxyServer {
             ? '流中断($reason),自动续流未能收尾,按原路径上报错误'
             : '流中断($reason),自动续流已收尾($handled)');
         return handled != null;
+      }
+      if (auditTask != null) {
+        log.warn('流中断($reason):本回合零输出,无内容可审计,直接降级为假审批/报错');
       }
       return emitAsk(
         question: '模型连接中断($reason)。当前任务是否已完成?',
@@ -1309,6 +1511,66 @@ class ProxyServer {
         tailEvents: finishEvents,
         logText: '模型结束回复',
       );
+    }
+
+    /// 把续跑/扣留的 finish 交给审计或假审批收尾;无法询问(无提问工具)时
+    /// 兜底把 finish 块原样写回 + [DONE],避免客户端只收到流中断。
+    /// 返回 false 仅表示客户端已断开(无需再写)。
+    Future<bool> finishWithHeld(List<String> held) async {
+      if (await emitFinishAsk(held)) return true;
+      if (writer.clientGone) return false;
+      await writeOut(held.join());
+      await writeOut(translator.doneEvent);
+      return true;
+    }
+
+    /// 自动续跑重试:部分结束(length/pause_turn)或可重试流失败(504/超时/断连/
+    /// 无 finish/空输出)后,在审计/假审批/报错之前先用 continueGenerate 无缝
+    /// 续跑,把后续输出并入同一助手消息,最多 maxAutoContinues 次。
+    /// 返回 null = 续跑不可用/失败/客户端已走(调用方走原有降级路径);
+    /// closed=true 表示续跑回合带工具调用收尾、[DONE] 已写;
+    /// 否则 held 为续跑回合扣住的 finish 块,交 finishWithHeld 审计/假审批。
+    Future<({bool closed, List<String>? held})?> tryAutoResume({
+      required String why,
+    }) async {
+      if (continueGenerate == null || writer.clientGone) return null;
+      if (autoContinues >= maxAutoContinues) {
+        log.warn('自动续跑($why)跳过:已达续跑预算 $maxAutoContinues');
+        return null;
+      }
+      if (!await confirmClientAlive()) {
+        log.info('自动续跑($why)前心跳失败:客户端已断开');
+        return null;
+      }
+      while (autoContinues < maxAutoContinues) {
+        autoContinues++;
+        log.warn('自动续跑($why):第 $autoContinues/$maxAutoContinues 次续跑重试');
+        final cont = await continueOnce();
+        if (cont == null) {
+          log.warn('自动续跑($why)未产出可用结果,降级到审批/报错路径');
+          return null;
+        }
+        if (writer.clientGone) return null;
+        if (cont.closed) {
+          await writeOut(translator.doneEvent);
+          return (closed: true, held: null);
+        }
+        final held = cont.heldFinish;
+        // 续跑又以部分结束(length/pause_turn)收尾且还有预算:再续一次;
+        // 纯叙述 stop 或预算用尽的 partial 交审计/假审批,不无限续。
+        if (held != null &&
+            translator.isPartialEnd &&
+            autoContinues < maxAutoContinues) {
+          continue;
+        }
+        if (held != null) {
+          return (closed: false, held: held);
+        }
+        // 无工具调用也没扣住 finish(非常规 finish 已原样写出):补 [DONE] 收尾。
+        await writeOut(translator.doneEvent);
+        return (closed: true, held: null);
+      }
+      return null;
     }
 
     try {
@@ -1352,10 +1614,11 @@ class ProxyServer {
           if (events == null || events.isEmpty) return;
           // finish=stop 且零 tool-call:模型在说「本轮结束了」。该 finish 块
           // 先扣住不写,等续跑/审计决策后决定原样收尾还是改成假审批。
-          if ((askTool != null || auditTask != null) &&
+          if ((askTool != null ||
+                  auditTask != null ||
+                  continueGenerate != null) &&
               line.contains('"type":"finish"') &&
-              t.finishedWithStop &&
-              t.toolCallCount == 0) {
+              t.isHoldableFinish) {
             heldFinishEvents = events;
             return;
           }
@@ -1464,6 +1727,30 @@ class ProxyServer {
       if (upstreamErr != null) {
         log.warn('上游流内错误 /v1/chat/completions: ${upstreamErr['body']}');
         final body = upstreamErr['body'];
+        // 网关/服务端临时错误(流内 504/503/502):先自动续跑重试,失败再降级审批/报错。
+        // 429 限流 / 4xx 不立即续(换 Key 与退避已在上游转发层处理,流内重发易再吃限流)。
+        if (isRetryableStreamUpstreamError(upstreamErr)) {
+          final r = await tryAutoResume(why: 'upstream-${upstreamErr['status']}');
+          if (r != null && r.closed) {
+            failedRequests++;
+            endReason = 'auto-resume(upstream-error)';
+            return;
+          }
+          if (r != null && r.held != null) {
+            final ok = await finishWithHeld(r.held!);
+            if (ok) {
+              successRequests++;
+              endReason = 'finish-ask(resumed-upstream-error)';
+            } else {
+              endReason = 'finish-ask-gone(resumed-upstream-error)';
+            }
+            return;
+          }
+          if (writer.clientGone) {
+            endReason = 'upstream-error-resume-gone';
+            return;
+          }
+        }
         if (await emitInterruptAsk('上游响应中断')) {
           failedRequests++;
           endReason = 'interrupt-ask(upstream-error)';
@@ -1484,6 +1771,27 @@ class ProxyServer {
       final incomplete = translator.incompleteDetail();
       if (incomplete != null) {
         log.warn('上游流未正常完成 /v1/chat/completions: $incomplete');
+        // 无 finish / 上游连接失败导致的截断:先自动续跑,失败再降级审批/报错。
+        final r = await tryAutoResume(why: 'incomplete');
+        if (r != null && r.closed) {
+          failedRequests++;
+          endReason = 'auto-resume(incomplete)';
+          return;
+        }
+        if (r != null && r.held != null) {
+          final ok = await finishWithHeld(r.held!);
+          if (ok) {
+            successRequests++;
+            endReason = 'finish-ask(resumed-incomplete)';
+          } else {
+            endReason = 'finish-ask-gone(resumed-incomplete)';
+          }
+          return;
+        }
+        if (writer.clientGone) {
+          endReason = 'incomplete-resume-gone';
+          return;
+        }
         if (await emitInterruptAsk('上游响应未正常结束')) {
           failedRequests++;
           endReason = 'interrupt-ask(incomplete: $incomplete)';
@@ -1502,6 +1810,27 @@ class ProxyServer {
         return;
       }
       if (!translator.hasOutput) {
+        // 零输出(常见于长思考撞满 length):先自动续跑一次,失败再降级审批/报错。
+        final r = await tryAutoResume(why: 'empty-upstream');
+        if (r != null && r.closed) {
+          failedRequests++;
+          endReason = 'auto-resume(empty)';
+          return;
+        }
+        if (r != null && r.held != null) {
+          final ok = await finishWithHeld(r.held!);
+          if (ok) {
+            successRequests++;
+            endReason = 'finish-ask(resumed-empty)';
+          } else {
+            endReason = 'finish-ask-gone(resumed-empty)';
+          }
+          return;
+        }
+        if (writer.clientGone) {
+          endReason = 'empty-resume-gone';
+          return;
+        }
         if (await emitInterruptAsk('上游无任何输出')) {
           failedRequests++;
           endReason = 'interrupt-ask(empty-upstream)';
@@ -1522,6 +1851,7 @@ class ProxyServer {
       // 同一个助手消息里,避免 IDE 把任务当成正常结束。
       if (auditTask == null &&
           continueGenerate != null &&
+          (lastRole == 'tool' || autoContinueStream) &&
           translator.finishedWithStop &&
           translator.toolCallCount == 0 &&
           translator.textLength <= 200) {
@@ -1593,7 +1923,34 @@ class ProxyServer {
       // 且用户看不到任何收尾询问。这里改写为一次「任务是否已完成」的假审批。
       final held = heldFinishEvents;
       if (held != null) {
-        if (await emitFinishAsk(held)) {
+        // 部分结束(length/pause_turn):先无缝自动续跑,续跑不可用/失败再降级审计/假审批。
+        if (translator.isPartialEnd) {
+          final r = await tryAutoResume(
+            why: 'partial-${translator.debugFinishReason}',
+          );
+          if (r != null && r.closed) {
+            successRequests++;
+            endReason = 'auto-resume(partial-end)';
+            return;
+          }
+          if (r != null && r.held != null) {
+            final ok = await finishWithHeld(r.held!);
+            if (ok) {
+              successRequests++;
+              endReason = 'finish-ask(resumed-partial)';
+            } else {
+              endReason = 'finish-ask-gone(resumed-partial)';
+            }
+            return;
+          }
+          if (writer.clientGone) {
+            endReason = 'partial-resume-client-gone';
+            return;
+          }
+          // 续跑失败:落到下面用原始扣留的 held 走审计/假审批降级。
+        }
+        final ok = await finishWithHeld(held);
+        if (ok) {
           successRequests++;
           endReason = 'finish-ask';
         } else {
@@ -1610,6 +1967,26 @@ class ProxyServer {
       endReason = 'client-gone';
     } on TimeoutException catch (_) {
       log.warn('上游流连续静默超过硬上限 /v1/chat/completions');
+      final r = await tryAutoResume(why: 'hard-idle-timeout');
+      if (r != null && r.closed) {
+        failedRequests++;
+        endReason = 'auto-resume(hard-idle-timeout)';
+        return;
+      }
+      if (r != null && r.held != null) {
+        final ok = await finishWithHeld(r.held!);
+        if (ok) {
+          successRequests++;
+          endReason = 'finish-ask(resumed-timeout)';
+        } else {
+          endReason = 'finish-ask-gone(resumed-timeout)';
+        }
+        return;
+      }
+      if (writer.clientGone) {
+        endReason = 'timeout-resume-gone';
+        return;
+      }
       if (await emitInterruptAsk('上游长时间无响应')) {
         failedRequests++;
         endReason = 'interrupt-ask(hard-idle-timeout)';
@@ -1626,6 +2003,34 @@ class ProxyServer {
       endReason = 'hard-idle-timeout';
     } catch (e) {
       log.error('上游流出错 /v1/chat/completions: $e');
+      // 仅对可重试的瞬时网络/IO 故障自动续跑;StateError 等代理自身异常不续,
+      // 直接走原有假审批/报错,避免把代理 bug 当成上游抖动反复重发。
+      final transientNetwork = e is HttpException ||
+          e is SocketException ||
+          e is HandshakeException ||
+          e is TimeoutException;
+      if (transientNetwork) {
+        final r = await tryAutoResume(why: 'network-${e.runtimeType}');
+        if (r != null && r.closed) {
+          failedRequests++;
+          endReason = 'auto-resume(network-error)';
+          return;
+        }
+        if (r != null && r.held != null) {
+          final ok = await finishWithHeld(r.held!);
+          if (ok) {
+            successRequests++;
+            endReason = 'finish-ask(resumed-network)';
+          } else {
+            endReason = 'finish-ask-gone(resumed-network)';
+          }
+          return;
+        }
+        if (writer.clientGone) {
+          endReason = 'network-resume-gone';
+          return;
+        }
+      }
       if (await emitInterruptAsk('代理转发失败')) {
         failedRequests++;
         endReason = 'interrupt-ask(error: $e)';
@@ -1834,7 +2239,8 @@ class ProxyServer {
         ? anthropicReq['model'] as String
         : CcDefaults.defaultModel;
 
-    final result = await upstream.forwardGenerate(
+    final result = await _forwardWithModelFallback(
+      alias: rewrite.alias,
       ccBody: ccBody,
       sessionId: sessionId,
       incomingHeaders: headers,
@@ -2138,7 +2544,8 @@ class ProxyServer {
       'input': respReq['input'],
     };
 
-    final result = await upstream.forwardGenerate(
+    final result = await _forwardWithModelFallback(
+      alias: rewrite.alias,
       ccBody: ccBody,
       sessionId: sessionId,
       incomingHeaders: headers,
@@ -2381,6 +2788,7 @@ class ProxyServer {
       'retried': retriedRequests,
       'stream': streamRequests,
       'keepalive': keepaliveSent,
+      'modelSwitches': modelSwitches,
     },
     'keys': pool.stats(),
   };

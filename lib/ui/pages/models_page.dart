@@ -126,6 +126,21 @@ class _ModelsPageState extends State<ModelsPage> {
                       color: AppTheme.textMuted,
                     ),
                   ),
+                  const SizedBox(height: AppTheme.s4),
+                  // 标注:429 自动换模型仅对 CommandFree 生效(逻辑见
+                  // proxy_server.dart 的 _forwardWithModelFallback)
+                  const Text(
+                    '标注:仅 CommandFree 生效 —— 上游返回 429 时自动在已设定的'
+                    '候选模型间切换并记录(日志 + 运行统计);候选全部 429 或'
+                    '重试次数超限后才向客户端返回失败。其他别名保持原有失败行为。'
+                    '模型记录每天凌晨 12:00(00:00)自动重置。'
+                    '已配置的模型若在后续拉取中下架(尤其 free),'
+                    '会自动替换为列表里的其他 free 模型(优先上下文最长的)。',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: AppTheme.warn,
+                    ),
+                  ),
                   const SizedBox(height: AppTheme.s12),
                   _SwitchOptionPickers(controller: c),
                 ],
