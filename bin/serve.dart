@@ -87,7 +87,7 @@ Future<void> main(List<String> args) async {
 
   await server.start();
   log.info('客户端接入: ${server.address}  固定 Key: ${server.apiKey}');
-  log.info('协议版本 ${CcDefaults.protocolVersion}(npm 有更新只告警,不自动改)');
+  log.info('协议版本 ${CcDefaults.protocolVersion}(需随官方 CLI 版本更新)');
   unawaited(upstream.checkProtocolDrift((level, msg) {
     if (level == 'warn') {
       log.warn(msg);

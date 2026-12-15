@@ -17,13 +17,12 @@ class DeviceProfile {
   String get slug => slugifyProjectPath(projectDir);
 }
 
-/// CC 线协议常量(对齐 command-code@1.53.1 源码)。
+/// CC 线常量(对齐 command-code@1.96.2 源码)。
 class CcDefaults {
   CcDefaults._();
 
-  /// 本代理实际实现的 wire 协议版本。npm 上有新版本只告警、不自动改 ——
-  /// 版本号跟着走而形状没变,等于「自称最新版却说旧方言」。
-  static const String protocolVersion = '1.53.1';
+  /// 上游校验的 CLI 协议版本。npm 上有新版本只告警、不自动改。
+  static const String protocolVersion = '1.96.2';
 
   static const String upstreamOrigin = 'https://api.commandcode.ai';
 
@@ -172,7 +171,7 @@ String getSessionId({
   return deriveSessionId(apiKey, ccBody);
 }
 
-/// /alpha/generate 的 9 键信封(threadId 由转发侧重排时插入)。
+/// /v1/generate 的 9 键信封(threadId 由转发侧重排时插入)。
 ///
 /// [openaiReq] 是 OpenAI 形状的请求体(Map)。返回的 Map 键顺序:
 /// config, memory, taste, skills, permissionMode, mode, params。

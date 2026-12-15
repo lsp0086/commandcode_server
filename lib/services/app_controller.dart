@@ -105,7 +105,7 @@ class AppController extends ChangeNotifier {
       log.success('已加载 ${pool.length} 个 Key');
     }
 
-    // 协议漂移检测(只告警,不改版本号)
+    // 协议漂移检测(只告警,不自动改版本号)
     unawaited(upstream.checkProtocolDrift((level, msg) {
       if (level == 'warn') {
         log.warn(msg);

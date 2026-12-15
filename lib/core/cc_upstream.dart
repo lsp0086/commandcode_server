@@ -109,7 +109,7 @@ class CcUpstream {
 
   // ── 主转发 ────────────────────────────────────────
 
-  /// 转发已构建好的 CC 信封到 /alpha/generate。
+  /// 转发已构建好的 CC 信封到当前 CLI 使用的 /v1/generate。
   /// Key 由池内按尝试获取;每 Key 首次使用前自动完成 fingerprint/lifecycle
   /// 预请求(节流在 _KeyState 内)。sessionId 由调用方按请求内容派生后传入,
   /// 同一次请求的所有尝试共用,避免上游看到不同 threadId。
@@ -171,7 +171,7 @@ class CcUpstream {
       try {
         final bodyBytes = utf8.encode(jsonEncode(body));
         final req = await _client
-            .openUrl('POST', Uri.parse('$upstreamOrigin/alpha/generate'))
+            .openUrl('POST', Uri.parse('$upstreamOrigin/v1/generate'))
             .timeout(connectTimeout);
         headers.forEach((k, v) => req.headers.set(k, v));
         req.contentLength = bodyBytes.length;
@@ -332,8 +332,8 @@ class CcUpstream {
       state.fingerprint = fingerprint;
 
       await Future.wait([
-        _postJson('$upstreamOrigin/alpha/fingerprint/record', headers, fingerprint),
-        _postJson('$upstreamOrigin/alpha/lifecycle-events', headers, {
+        _postJson('$upstreamOrigin/v1/fingerprint/record', headers, fingerprint),
+        _postJson('$upstreamOrigin/v1/lifecycle-events', headers, {
           'eventType': 'cli_session_exists',
           'metadata': {
             'sessionId': 'sess_${_hex(8)}',
@@ -395,7 +395,7 @@ class CcUpstream {
     if (apiKey != null && apiKey.isNotEmpty) {
       try {
         final req = await _client
-            .openUrl('GET', Uri.parse('$upstreamOrigin/provider/v1/models'))
+            .openUrl('GET', Uri.parse('$upstreamOrigin/provider/v1/models?view=client'))
             .timeout(const Duration(seconds: 10));
         req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $apiKey');
         req.headers.set('x-cli-environment', 'production');

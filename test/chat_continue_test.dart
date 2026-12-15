@@ -13,7 +13,7 @@ import 'package:commandcode_server/core/log_store.dart';
 import 'package:commandcode_server/core/proxy_server.dart';
 import 'package:test/test.dart';
 
-/// 按 /alpha/generate 调用次数返回不同 NDJSON 的假上游。
+/// 按 /v1/generate 调用次数返回不同 NDJSON 的假上游。
 abstract class FakeUpstream {
   HttpServer get server;
 }
@@ -28,7 +28,7 @@ class SequencedFakeCc implements FakeUpstream {
   final List<String> paths = [];
   final List<String> seenBodies = [];
 
-  int get generateCount => paths.where((p) => p == '/alpha/generate').length;
+  int get generateCount => paths.where((p) => p == '/v1/generate').length;
 
   Future<void> start() async {
     server = await HttpServer.bind('127.0.0.1', 0);
@@ -86,7 +86,7 @@ class HangingAuditFakeCc implements FakeUpstream {
     );
     final res = req.response;
     res.statusCode = 200;
-    if (req.uri.path != '/alpha/generate') {
+    if (req.uri.path != '/v1/generate') {
       res.headers.contentType = ContentType.json;
       res.write('{}');
       await res.close();

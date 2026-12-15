@@ -35,15 +35,16 @@ class FakeCcUpstream {
   final Map<String, int> keyAttempts = <String, int>{};
   final List<String> seenBodies = [];
   final List<String> seenSessionIds = [];
+  final List<String> seenVersions = [];
 
   Future<void> start() async {
     server = await HttpServer.bind('127.0.0.1', 0);
     server.listen(_handle);
   }
 
-  /// 只数 /alpha/generate 的次数(排除指纹 / lifecycle 预请求)。
+  /// 只数 /v1/generate 的次数(排除指纹 / lifecycle 预请求)。
   int get generateCount =>
-      paths.where((p) => p == '/alpha/generate').length;
+      paths.where((p) => p == '/v1/generate').length;
 
   Future<void> stop() async => await server.close(force: true);
 
@@ -52,8 +53,9 @@ class FakeCcUpstream {
     requests++;
     paths.add(req.uri.path);
     final auth = req.headers.value('authorization') ?? '(none)';
+    seenVersions.add(req.headers.value('x-command-code-version') ?? '(none)');
     // 只统计生成请求的 Key 分布(指纹 / lifecycle 预请求也带 Authorization)
-    if (req.uri.path == '/alpha/generate') {
+    if (req.uri.path == '/v1/generate') {
       keyAttempts[auth] = (keyAttempts[auth] ?? 0) + 1;
     }
     seenSessionIds.add(req.headers.value('x-session-id') ?? '');
@@ -301,6 +303,12 @@ void main() {
     );
     // 2 次生成请求;fingerprint + lifecycle 只在第一次发(节流 8h)
     expect(fake2.requests, 4);
+    expect(fake2.paths, containsAll([
+      '/v1/fingerprint/record',
+      '/v1/lifecycle-events',
+      '/v1/generate',
+    ]));
+    expect(fake2.seenVersions, everyElement(CcDefaults.protocolVersion));
     // 再调一次 ensureInitialized 不应再发(节流期内)
     await u.ensureInitialized('user_init_a');
     expect(fake2.requests, 4);

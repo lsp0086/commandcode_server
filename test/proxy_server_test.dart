@@ -20,7 +20,7 @@ class FakeCc {
   int? status;
   final List<String>? ndjson;
 
-  /// 按 /alpha/generate 的 params.model 指定状态码(优先于 [status]),
+  /// 按 /v1/generate 的 params.model 指定状态码(优先于 [status]),
   /// 用于验证 CommandFree 429 自动换模型。
   final Map<String, int>? statusByModel;
 
@@ -29,9 +29,9 @@ class FakeCc {
   final List<String> paths = [];
   final List<String> seenBodies = [];
 
-  /// 只数 /alpha/generate 的次数(排除指纹 / lifecycle 预请求)。
+  /// 只数 /v1/generate 的次数(排除指纹 / lifecycle 预请求)。
   int get generateCount =>
-      paths.where((p) => p == '/alpha/generate').length;
+      paths.where((p) => p == '/v1/generate').length;
 
   Future<void> start() async {
     server = await HttpServer.bind('127.0.0.1', 0);
@@ -58,7 +58,7 @@ class FakeCc {
     seenBodies.add(bodyText);
     final res = req.response;
     final perModel = statusByModel;
-    final s = perModel != null && req.uri.path == '/alpha/generate'
+    final s = perModel != null && req.uri.path == '/v1/generate'
         ? perModel[_bodyModel(bodyText)]
         : status;
     if (s != null && s != 200) {
@@ -267,7 +267,7 @@ void main() {
     slow.listen((req) async {
       await req.drain<void>();
       final res = req.response;
-      if (req.uri.path != '/alpha/generate') {
+      if (req.uri.path != '/v1/generate') {
         res.statusCode = 200;
         res.headers.contentType = ContentType.json;
         res.write('{}');
@@ -431,7 +431,7 @@ void main() {
     slowUpstream.listen((req) async {
       await req.drain<void>();
       final res = req.response;
-      if (req.uri.path != '/alpha/generate') {
+      if (req.uri.path != '/v1/generate') {
         res.statusCode = 200;
         res.headers.contentType = ContentType.json;
         res.write('{}');

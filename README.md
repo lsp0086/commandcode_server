@@ -85,14 +85,14 @@ curl http://127.0.0.1:8001/v1/chat/completions \
 
 ## 反检测(与 Node 版逐字段对齐)
 
-- **设备指纹**:每 Key 首次请求前 `POST /alpha/fingerprint/record`,信号值
+- **设备指纹**:每 Key 首次请求前 `POST /v1/fingerprint/record`,信号值
   (MachineGuid 形状 / MAC / `DESKTOP-xxxxxx` 主机名 / git 邮箱)由 API Key
   **确定性派生**(sha256),并按 CLI 算法哈希 —— 同一 Key 永远报告同一台设备。
-- **Lifecycle**:Key 初始化时并行 `POST /alpha/lifecycle-events`
+- **Lifecycle**:Key 初始化时并行 `POST /v1/lifecycle-events`
   (`cli_session_exists`),与生成请求共用 `User-Agent: cli`。
 - **Session ID**:客户端带 session header 时优先;否则按请求内容确定性派生
   (sha1 → UUID)。信封 `threadId` 仅在合法 UUID 时插入。
-- **版本号**:`x-command-code-version` 报实际实现的协议版本(1.53.1);
+- **版本号**:`x-command-code-version` 报实际实现的协议版本(1.96.2);
   启动时查 npm registry,**漂移只告警、不自动改**。
 - **CLI 信封**:9 键(config / memory / taste / skills / permissionMode /
   threadId / mode / promptCache / params),`x-cli-environment: production`、

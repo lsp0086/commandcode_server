@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 
-/// 设备指纹:形态与哈希逐字对齐官方 CLI(command-code@1.53.1,1.54.0 复核未变)。
+/// 设备指纹:形态与哈希逐字对齐官方 CLI(command-code@1.96.2)。
 ///
 /// 唯一区别是「信号值」:CLI 读真实机器(注册表 / ioreg / machine-id、网卡 MAC、
 /// os.userInfo、git config),这里按 apiKey 确定性地伪造一组逼真值。
