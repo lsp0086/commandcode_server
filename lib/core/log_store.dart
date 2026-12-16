@@ -57,7 +57,18 @@ class LogStore {
 
   void clear() => entries.clear();
 
-  Future<void> _appendFile(LogEntry e) async {
+  // 文件写必须串行:并发 writeAsString(append) 会互相覆盖/截断——
+  // 主流程与审计/保活并发写日志时曾吞掉整条 WARN 行、留下半行残片。
+  Future<void> _fileQueue = Future<void>.value();
+
+  void _appendFile(LogEntry e) {
+    if (_fileBroken) return;
+    _fileQueue = _fileQueue
+        .then((_) => _writeLogEntry(e))
+        .catchError((_) {});
+  }
+
+  Future<void> _writeLogEntry(LogEntry e) async {
     if (_fileBroken) return;
     if (!_fileReady) {
       _fileReady = true;
@@ -77,5 +88,9 @@ class LogStore {
     }
   }
 
-  Future<void> dispose() async => _controller.close();
+  Future<void> dispose() async {
+    // 收尾前排空在途写入,避免退出时丢最后几条日志。
+    await _fileQueue;
+    await _controller.close();
+  }
 }

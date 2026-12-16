@@ -151,6 +151,16 @@ const auditNotDoneTurn = [
   '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":80,"outputTokens":12}}',
 ];
 
+/// 审计回合被上游打回「历史 assistant 消息缺 reasoning_content」(流内 400)。
+const auditMissingReasoningTurn = [
+  '{"type":"start"}',
+  '{"type":"error","error":{"type":"invalid_request_error",'
+  '"message":"Missing required parameter: \'messages[2].reasoning_content\'. '
+  'This model needs the reasoning of every earlier assistant message: '
+  'send back the \'reasoning_content\' returned with that message.",'
+  '"statusCode":400}}',
+];
+
 /// 部分结束:模型在任务中途输出撞满 max_tokens(finishReason=length)、零工具调用。
 const lengthTruncatedTurn = [
   '{"type":"start"}',
@@ -525,6 +535,44 @@ void main() {
       expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
       expect(sse, contains('"finish_reason":"tool_calls"'));
       expect(fake.seenBodies.last, contains('请继续执行'));
+    } finally {
+      await server.stop();
+      await fake.stop();
+    }
+  });
+
+  test('自动续流:审计回合被打回缺 reasoning_content,补齐占位后重发', () async {
+    // 审计请求会追加一条不带思考内容的 assistant 消息,thinking 模型要求
+    // 历史里每条 assistant 消息都带 reasoning,否则整轮 400。代理应识别该
+    // 错误并补齐占位重发,而不是把审计判成「无法判定」后盲目收尾。
+    final fake = SequencedFakeCc([
+      narrationOnly,
+      auditMissingReasoningTurn,
+      auditDoneTurn,
+      auditDoneTurn,
+      auditDoneTurn,
+    ]);
+    await fake.start();
+    final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
+    final server = await startProxy(fake, pool, autoContinueStream: true);
+    try {
+      final sse = await chatStream(
+        server,
+        bodyWith([
+          {'role': 'user', 'content': '优化对话流 UI'},
+          {'role': 'assistant', 'content': '上一轮回复'},
+        ]),
+      );
+      expect(fake.generateCount, 5, reason: '正文 + 第 1 轮审计打回 + 补齐重发 + 后两轮审计');
+      expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
+      expect(sse, contains('"finish_reason":"stop"'));
+      expect(sse, isNot(contains('AskUserQuestion')));
+      // 首次审计请求不带思考内容;重发的审计请求 assistant 消息必须带 reasoning。
+      final auditBodies =
+          fake.seenBodies.where((b) => b.contains('综合审计')).toList();
+      expect(auditBodies.length, 4, reason: '第 1 轮打回 + 重发 + 后两轮审计');
+      expect(auditBodies[0], isNot(contains('"type":"reasoning"')));
+      expect(auditBodies[1], contains('"type":"reasoning"'));
     } finally {
       await server.stop();
       await fake.stop();

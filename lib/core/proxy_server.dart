@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'cc_convert.dart';
 import 'cc_envelope.dart';
 import 'cc_errors.dart';
+import 'cc_free_catalog.dart';
 import 'cc_models.dart';
 import 'cc_translators.dart';
 import 'cc_upstream.dart';
@@ -101,8 +102,8 @@ class _ClientGoneAbort implements Exception {
 
 /// 流内上游错误是否值得「自动续跑重试」:网关/服务端临时故障
 /// (500/502/503/504,含流内 `<NNN>` 状态与映射后的 status)。
-/// 429 限流与 4xx 不在此列——换 Key/退避已在上游转发层处理,
-/// 流内立即重发大概率再吃一次限流。
+/// 429 限流不在此列——流内 429 由「免费模型换模型 / 付费模型换 Key」
+/// 的专门重发处理(见 resendAfterStream429);其余 4xx 重发大概率复现。
 bool isRetryableStreamUpstreamError(Map<String, dynamic>? err) {
   if (err == null) return false;
   bool retryable(dynamic s) =>
@@ -506,17 +507,17 @@ class ProxyServer {
     return accept.contains('text/event-stream');
   }
 
-  // ── CommandFree 429 自动换模型 ───────────────────
+  // ── 别名 多模型切换 ───────────────────────────────
   //
-  // 仅对 [commandFreeAlias](CommandFree)生效:
-  //   · 上游返回 429 时,在当前别名已设定的候选模型(界面里的 A/B/...)之间
-  //     依次切换,每次都把新指向写回 virtualModels / 停靠下标(界面即时可见),
-  //     并写日志 + 累计 modelSwitches 作为记录;
-  //   · 每个候选最多尝试一次;候选全部 429 或切换次数达到上游重试上限后,
-  //     把最后一次 429 结果原样交给调用方(即向下游返回失败);
-  //   · 其他别名与真实模型不走该逻辑,保持原有失败语义。
+  // 任一别名只要在配置里登记了 ≥2 个候选模型,上游返回 429 时就会在候选间
+  // 依次切换(每个候选最多尝试一次),每次切换把新指向写回 virtualModels /
+  // 停靠下标(界面即时可见),并写日志 + 累计 modelSwitches 作为记录;
+  // 候选全部 429 或切换次数达到上游重试上限后,把最后一次 429 原样交还调用方
+  // (即向下游返回失败)。单目标别名与真实模型不走该逻辑,保持原有失败语义。
+  // 仅 CommandFree 别名在模型下架兜底里强制走 free 替换,其余别名的 free 候选
+  // 仍按 free 规则兜底;自动切换本身对所有多候选别名生效。
 
-  /// 带 CommandFree 429 自动换模型的转发。
+  /// 带别名 429 自动换模型的转发。
   Future<UpstreamResult> _forwardWithModelFallback({
     required String? alias,
     required Map<String, dynamic> ccBody,
@@ -528,8 +529,8 @@ class ProxyServer {
       sessionId: sessionId,
       incomingHeaders: incomingHeaders,
     );
-    // 只对 CommandFree 生效;429 之外(含成功)保持原样
-    if (alias == null || alias != commandFreeAlias || result.status != 429) {
+    // 只对登记了 ≥2 个候选的别名生效;429 之外(含成功)保持原样
+    if (alias == null || result.status != 429) {
       return result;
     }
     final options = switchOptionsByAlias[alias] ?? const <String>[];
@@ -810,90 +811,114 @@ class ProxyServer {
     bool Function()? clientGone,
   }) async {
     if (clientGone?.call() ?? false) throw const _ClientGoneAbort();
-    final auditReq = Map<String, dynamic>.from(openaiReq);
-    final msgs = List<dynamic>.from(messages);
     final text = turnText.trim();
-    if (text.isNotEmpty) {
-      msgs.add({'role': 'assistant', 'content': text});
+
+    List<dynamic> buildMsgs({required bool backfill}) {
+      final msgs = List<dynamic>.from(messages);
+      if (text.isNotEmpty) {
+        msgs.add({'role': 'assistant', 'content': text});
+      }
+      msgs.add({
+        'role': 'user',
+        'content': '请对当前任务做第 $round/3 轮综合审计:对照最初的需求、'
+            '已经完成的全部操作与工具结果,判断任务是否真的全部完成。\n'
+            '只输出一行结论,格式必须是「结论:已完成」或「结论:未完成」;'
+            '未完成时在结论后另起一行写明还缺哪些工作。不要调用任何工具。',
+      });
+      return backfill ? backfillAssistantReasoning(msgs) : msgs;
     }
-    msgs.add({
-      'role': 'user',
-      'content': '请对当前任务做第 $round/3 轮综合审计:对照最初的需求、'
-          '已经完成的全部操作与工具结果,判断任务是否真的全部完成。\n'
-          '只输出一行结论,格式必须是「结论:已完成」或「结论:未完成」;'
-          '未完成时在结论后另起一行写明还缺哪些工作。不要调用任何工具。',
-    });
-    auditReq['messages'] = msgs;
-    final ccBody = buildCcRequest(
-      auditReq,
-      device: device,
-      cliMode: cliMode,
-      emptySystemPlaceholder: emptySystemPlaceholder,
-    );
-    UpstreamResult result;
-    try {
-      result = await upstream.forwardGenerate(
-        ccBody: ccBody,
-        sessionId: sessionId,
-        incomingHeaders: headers,
+
+    // 审计请求自身可能被打回「历史缺 reasoning_content」:审计追加的 assistant
+    // 消息不带思考内容,thinking 模型要求历史里每条 assistant 消息都带 reasoning。
+    // 命中后补齐占位重发一次(只重发一次,再失败按「无法判定」处理)。
+    var backfill = false;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final auditReq = Map<String, dynamic>.from(openaiReq);
+      auditReq['messages'] = buildMsgs(backfill: backfill);
+      final ccBody = buildCcRequest(
+        auditReq,
+        device: device,
+        cliMode: cliMode,
+        emptySystemPlaceholder: emptySystemPlaceholder,
       );
-    } catch (e) {
-      log.warn('自动续流审计第 $round/3 轮请求失败: $e');
+      UpstreamResult result;
+      try {
+        result = await upstream.forwardGenerate(
+          ccBody: ccBody,
+          sessionId: sessionId,
+          incomingHeaders: headers,
+        );
+      } catch (e) {
+        log.warn('自动续流审计第 $round/3 轮请求失败: $e');
+        return null;
+      }
+      if (result.attempts > 1) retriedRequests++;
+      if (!result.ok || result.response == null) {
+        log.warn('自动续流审计第 $round/3 轮上游返回 ${result.status}');
+        return null;
+      }
+      final buf = StringBuffer();
+      // 审计回合本身也可能被上游打回(典型:免费模型服务不可用,200 后流内报错)。
+      // 这种情况要单独记日志,不能和「审计答非所问」混在一起。
+      String? streamError;
+      Map<String, dynamic>? streamErrBody;
+      try {
+        await pumpLines(
+          result.response!,
+          (line) async {
+            final trimmed = line.trim();
+            if (trimmed.isEmpty) return;
+            Map<String, dynamic> event;
+            try {
+              final decoded = jsonDecode(trimmed);
+              if (decoded is! Map<String, dynamic>) return;
+              event = decoded;
+            } catch (_) {
+              return;
+            }
+            if (event['type'] == 'error') {
+              final mapped = mapCcEventError(event);
+              final err = mapped.body['error'];
+              streamError =
+                  '${mapped.status} ${err is Map ? err['message'] : ''}'.trim();
+              streamErrBody = mapped.body;
+              return;
+            }
+            if (event['type'] != 'text-delta') return;
+            if (buf.length >= 2000) return;
+            buf.write((event['text'] ?? '').toString());
+          },
+          idle: streamIdleTimeout,
+          hardIdle: effectiveStreamHardIdleTimeout,
+          shouldAbort: clientGone,
+        );
+      } on _ClientGoneAbort {
+        log.info('自动续流审计第 $round/3 轮读取中止:客户端已断开');
+        rethrow;
+      } catch (e) {
+        log.warn('自动续流审计第 $round/3 轮读取失败: $e');
+      }
+      if (clientGone?.call() ?? false) throw const _ClientGoneAbort();
+
+      if (streamErrBody != null &&
+          !backfill &&
+          isMissingReasoningContentError(streamErrBody)) {
+        log.warn('自动续流审计第 $round/3 轮被上游要求回传 reasoning_content,'
+            '补齐后重发');
+        backfill = true;
+        continue;
+      }
+
+      final verdict = buf.toString();
+      log.info('自动续流审计第 $round/3 轮结论: '
+          '"${verdict.length > 160 ? '${verdict.substring(0, 160)}…' : verdict}"');
+      // 先判「未完成」:像「未完成,请继续」这类回答里也含「完成」二字。
+      if (verdict.contains('未完成')) return false;
+      if (verdict.contains('已完成')) return true;
+      if (streamError != null) {
+        log.warn('自动续流审计第 $round/3 轮上游流内错误: $streamError');
+      }
       return null;
-    }
-    if (result.attempts > 1) retriedRequests++;
-    if (!result.ok || result.response == null) {
-      log.warn('自动续流审计第 $round/3 轮上游返回 ${result.status}');
-      return null;
-    }
-    final buf = StringBuffer();
-    // 审计回合本身也可能被上游打回(典型:免费模型服务不可用,200 后流内报错)。
-    // 这种情况要单独记日志,不能和「审计答非所问」混在一起。
-    String? streamError;
-    try {
-      await pumpLines(
-        result.response!,
-        (line) async {
-          final trimmed = line.trim();
-          if (trimmed.isEmpty) return;
-          Map<String, dynamic> event;
-          try {
-            final decoded = jsonDecode(trimmed);
-            if (decoded is! Map<String, dynamic>) return;
-            event = decoded;
-          } catch (_) {
-            return;
-          }
-          if (event['type'] == 'error') {
-            final mapped = mapCcEventError(event);
-            final err = mapped.body['error'];
-            streamError =
-                '${mapped.status} ${err is Map ? err['message'] : ''}'.trim();
-            return;
-          }
-          if (event['type'] != 'text-delta') return;
-          if (buf.length >= 2000) return;
-          buf.write((event['text'] ?? '').toString());
-        },
-        idle: streamIdleTimeout,
-        hardIdle: effectiveStreamHardIdleTimeout,
-        shouldAbort: clientGone,
-      );
-    } on _ClientGoneAbort {
-      log.info('自动续流审计第 $round/3 轮读取中止:客户端已断开');
-      rethrow;
-    } catch (e) {
-      log.warn('自动续流审计第 $round/3 轮读取失败: $e');
-    }
-    if (clientGone?.call() ?? false) throw const _ClientGoneAbort();
-    final verdict = buf.toString();
-    log.info('自动续流审计第 $round/3 轮结论: '
-        '"${verdict.length > 160 ? '${verdict.substring(0, 160)}…' : verdict}"');
-    // 先判「未完成」:像「未完成,请继续」这类回答里也含「完成」二字。
-    if (verdict.contains('未完成')) return false;
-    if (verdict.contains('已完成')) return true;
-    if (streamError != null) {
-      log.warn('自动续流审计第 $round/3 轮上游流内错误: $streamError');
     }
     return null;
   }
@@ -1083,6 +1108,14 @@ class ProxyServer {
         messages is List && messages.isNotEmpty && messages.last is Map
         ? (messages.last as Map)['role']?.toString()
         : null;
+    // 上游部分 provider(thinking 模型)要求:请求历史里**每条** assistant 消息
+    // 都带回 reasoning_content,否则整轮 400
+    // (Missing required parameter: 'messages[N].reasoning_content')。
+    // 客户端(IDE)回传历史时通常不带思考内容 → 命中该错误后用占位补齐并重发。
+    // strictReasoning 一旦置位,本轮后续请求(审计/续跑/循环重提)也一并补齐。
+    var strictReasoning = false;
+    List<dynamic> withReasoning(List<dynamic> msgs) =>
+        strictReasoning ? backfillAssistantReasoning(msgs) : msgs;
     // 续跑闭包对所有带工具的流式回合可用:既服务旧的「纯叙述自动续跑」
     // (其额外触发条件 lastRole==tool/autoContinueStream 在 _chatStream 内保留,
     //  避免普通提问的短叙述被自动续跑),也服务部分结束(length/pause_turn)与
@@ -1090,11 +1123,13 @@ class ProxyServer {
     if (isStream && toolCount > 0) {
       continueGenerate = () async {
         final retryReq = Map<String, dynamic>.from(openaiReq);
-        retryReq['messages'] = List<dynamic>.from(messages as List)
-          ..add({
-            'role': 'user',
-            'content': '请继续执行:直接调用所需工具完成剩余操作,不要只输出计划或过渡语。',
-          });
+        retryReq['messages'] = withReasoning(
+          List<dynamic>.from(messages as List)
+            ..add({
+              'role': 'user',
+              'content': '请继续执行:直接调用所需工具完成剩余操作,不要只输出计划或过渡语。',
+            }),
+        );
         final retryCc = buildCcRequest(
           retryReq,
           device: device,
@@ -1119,14 +1154,16 @@ class ProxyServer {
         final retryReq = Map<String, dynamic>.from(openaiReq);
         final safeExcerpt =
             excerpt.length > 300 ? excerpt.substring(excerpt.length - 300) : excerpt;
-        retryReq['messages'] = List<dynamic>.from(messages)
-          ..add({
-            'role': 'user',
-            'content': '检测到你刚才的回复陷入了重复循环($detail),'
-                '重复片段摘录如下:\n$safeExcerpt\n'
-                '请立即停止重复:不要复述已输出内容,换一种方式直接继续完成任务,'
-                '需要调工具就直接调工具。',
-          });
+        retryReq['messages'] = withReasoning(
+          List<dynamic>.from(messages)
+            ..add({
+              'role': 'user',
+              'content': '检测到你刚才的回复陷入了重复循环($detail),'
+                  '重复片段摘录如下:\n$safeExcerpt\n'
+                  '请立即停止重复:不要复述已输出内容,换一种方式直接继续完成任务,'
+                  '需要调工具就直接调工具。',
+            }),
+        );
         final retryCc = buildCcRequest(
           retryReq,
           device: device,
@@ -1143,6 +1180,101 @@ class ProxyServer {
       };
     }
 
+    // 补齐 reasoning_content 后重发本轮请求(只在命中该校验错误时触发)。
+    Future<UpstreamResult?> Function()? reasoningRepair;
+    if (messages is List) {
+      reasoningRepair = () async {
+        strictReasoning = true;
+        final repairedReq = Map<String, dynamic>.from(openaiReq);
+        repairedReq['messages'] = backfillAssistantReasoning(messages);
+        final repairedCc = buildCcRequest(
+          repairedReq,
+          device: device,
+          cliMode: cliMode,
+          emptySystemPlaceholder: emptySystemPlaceholder,
+        );
+        // 保留首次尝试可能已切换的模型(CommandFree 命中 429 时会换模型)。
+        final origParams = ccBody['params'];
+        final repairedParams = repairedCc['params'];
+        if (origParams is Map && repairedParams is Map) {
+          final origModel = origParams['model'];
+          if (origModel != null) repairedParams['model'] = origModel;
+        }
+        final repaired = await _forwardWithModelFallback(
+          alias: rewrite.alias,
+          ccBody: repairedCc,
+          sessionId: sessionId,
+          incomingHeaders: headers,
+        );
+        if (repaired.attempts > 1) retriedRequests++;
+        return repaired;
+      };
+    }
+
+    // 流内 429(配额用尽/限流)兜底重发:免费模型优先在别名候选里换一个
+    // 没试过的模型(模型级限流,不烧 Key 配额);付费模型或免费候选试完则
+    // 直接换 Key —— 把当前 Key 标记冷却,forwardGenerate 会从池里挑另一个
+    // 未冷却的 Key(其内部同样带 HTTP 429 换 Key)。闭包维护已试模型集合,
+    // 无可再切换时返回 null,由 _chatStream 的循环降级到报错/假审批路径。
+    final tried429Models = <String>{};
+    Future<UpstreamResult?> Function(KeyInfoLike currentKey, int? retryAfterSec)?
+    resendAfterStream429;
+    if (isStream) {
+      resendAfterStream429 = (currentKey, retryAfterSec) async {
+        final params = ccBody['params'];
+        final alias = rewrite.alias;
+        final currentModel =
+            params is Map ? (params['model'] ?? '').toString() : '';
+        if (currentModel.isNotEmpty) tried429Models.add(currentModel);
+
+        // 免费模型:优先换模型(复用别名的候选表与停靠下标逻辑)
+        if (alias != null &&
+            params is Map &&
+            CcFreeCatalog.isFree(currentModel)) {
+          final candidate = _nextFallbackCandidate(alias, tried429Models);
+          if (candidate != null) {
+            params['model'] = candidate;
+            virtualModels[alias] = candidate;
+            tried429Models.add(candidate);
+            modelSwitches++;
+            log.warn('$alias 流内 429,自动切换模型:$currentModel → $candidate');
+            onModelSwitched?.call(alias, currentModel, candidate);
+            final switched = await upstream.forwardGenerate(
+              ccBody: ccBody,
+              sessionId: sessionId,
+              incomingHeaders: headers,
+            );
+            if (switched.attempts > 1) retriedRequests++;
+            return switched;
+          }
+        }
+
+        // 付费模型(或免费候选已试完):换 Key。先按 HTTP 429 的语义把当前
+        // Key 标记限流冷却;池里还有其它未冷却 Key 才切换重发,单 Key /
+        // 全部冷却 → 返回 null 交降级路径。
+        if (currentKey is KeyInfo) {
+          pool.markRateLimited(
+            currentKey,
+            retryAfter: retryAfterSec != null
+                ? Duration(seconds: retryAfterSec.clamp(5, 120))
+                : null,
+          );
+        }
+        if (pool.keys.any((k) => !k.isBlocked && k != currentKey)) {
+          log.warn('流内 429:Key ${currentKey.masked} 限流冷却,换 Key 重发');
+          final retry = await upstream.forwardGenerate(
+            ccBody: ccBody,
+            sessionId: sessionId,
+            incomingHeaders: headers,
+          );
+          if (retry.attempts > 1) retriedRequests++;
+          return retry;
+        }
+        log.warn('流内 429:无其它未冷却 Key 可切换(Key 池用尽)');
+        return null;
+      };
+    }
+
     // 自动续流:收尾不再弹假审批,改为连问 3 轮综合审计;
     // 任一轮判未完成就直接续跑,三轮都判已完成才静默收尾。
     // clientGone 由 _chatStream 注入:心跳确认客户端已断开时立即中止审计。
@@ -1151,7 +1283,7 @@ class ProxyServer {
     if (isStream && autoContinueStream && toolCount > 0) {
       auditTask = (turnText, round, clientGone) => _auditTaskDone(
         openaiReq: openaiReq,
-        messages: messages is List ? messages : const [],
+        messages: withReasoning(messages is List ? messages : const []),
         turnText: turnText,
         headers: headers,
         sessionId: sessionId,
@@ -1172,9 +1304,18 @@ class ProxyServer {
         askTool: askTool,
         auditTask: auditTask,
         lastRole: lastRole,
+        reasoningRepair: reasoningRepair,
+        resendAfterStream429: resendAfterStream429,
       );
     } else {
-      await _chatNonStream(res, result, model, completionId, created);
+      await _chatNonStream(
+        res,
+        result,
+        model,
+        completionId,
+        created,
+        reasoningRepair: reasoningRepair,
+      );
     }
   }
 
@@ -1186,6 +1327,9 @@ class ProxyServer {
     int created, {
     Future<UpstreamResult?> Function()? continueGenerate,
     Future<UpstreamResult?> Function(String detail, String excerpt)? loopRetry,
+    Future<UpstreamResult?> Function()? reasoningRepair,
+    Future<UpstreamResult?> Function(KeyInfoLike currentKey, int? retryAfterSec)?
+    resendAfterStream429,
     String? askTool,
     String? lastRole,
     Future<bool?> Function(String turnText, int round, bool Function()? clientGone)?
@@ -1727,45 +1871,162 @@ class ProxyServer {
       if (upstreamErr != null) {
         log.warn('上游流内错误 /v1/chat/completions: ${upstreamErr['body']}');
         final body = upstreamErr['body'];
-        // 网关/服务端临时错误(流内 504/503/502):先自动续跑重试,失败再降级审批/报错。
-        // 429 限流 / 4xx 不立即续(换 Key 与退避已在上游转发层处理,流内重发易再吃限流)。
-        if (isRetryableStreamUpstreamError(upstreamErr)) {
-          final r = await tryAutoResume(why: 'upstream-${upstreamErr['status']}');
-          if (r != null && r.closed) {
-            failedRequests++;
-            endReason = 'auto-resume(upstream-error)';
-            return;
-          }
-          if (r != null && r.held != null) {
-            final ok = await finishWithHeld(r.held!);
-            if (ok) {
-              successRequests++;
-              endReason = 'finish-ask(resumed-upstream-error)';
-            } else {
-              endReason = 'finish-ask-gone(resumed-upstream-error)';
+        // 流内 429(配额用尽/限流):免费模型优先换其它候选模型、付费模型换
+        // Key 重发,循环直到切换成功、无可再切换或重发已有输出(避免重复
+        // 内容已下发客户端)。仅在尚无输出时重发——与下方补齐重发同理。
+        if (resendAfterStream429 != null &&
+            upstreamErr['status'] == 429 &&
+            !translator.hasOutput) {
+          final retryAfterSec = body is Map && body['retry_after'] is num
+              ? (body['retry_after'] as num).toInt()
+              : null;
+          var curKey = result.key;
+          while (true) {
+            UpstreamResult? retry429;
+            try {
+              retry429 = await resendAfterStream429(curKey, retryAfterSec);
+            } catch (e) {
+              log.warn('流内 429 切换重发请求失败: $e');
             }
-            return;
-          }
-          if (writer.clientGone) {
-            endReason = 'upstream-error-resume-gone';
-            return;
+            if (retry429 == null) {
+              log.warn('流内 429 无可再切换(候选已试完/Key 池用尽),按错误路径收尾');
+              break;
+            }
+            if (!retry429.ok || retry429.response == null) {
+              log.warn('流内 429 切换重发上游返回 ${retry429.status},按错误路径收尾');
+              break;
+            }
+            final cont = OpenAiSseTranslator(model, completionId, created);
+            var pumpFailed = false;
+            try {
+              await pumpLines(
+                retry429.response!,
+                makeOnLine(cont),
+                idle: streamIdleTimeout,
+                hardIdle: effectiveStreamHardIdleTimeout,
+                shouldAbort: isClientGone,
+                onIdle: (quiet) => log.info(
+                  '流内 429 切换重发后上游静默 ${quiet.inSeconds}s,'
+                  '继续保活等待 (/v1/chat/completions)',
+                ),
+              );
+            } on _ClientGoneAbort {
+              endReason = 'client-gone';
+              return;
+            } on TimeoutException {
+              pumpFailed = true;
+            } catch (e) {
+              log.warn('流内 429 切换重发读取失败: $e');
+              pumpFailed = true;
+            }
+            if (writer.clientGone) {
+              endReason = 'client-gone';
+              return;
+            }
+            if (!pumpFailed &&
+                cont.upstreamError == null &&
+                cont.incompleteDetail() == null) {
+              translator = cont;
+              log.warn('流内 429 切换重发成功,已接续输出');
+              break;
+            }
+            // 本次重发未成功:仅当仍是无输出的流内 429 才继续切换,
+            // 其它错误(或已有输出)交回下方原错误路径。
+            final contErr = cont.upstreamError;
+            if (pumpFailed ||
+                contErr == null ||
+                contErr['status'] != 429 ||
+                cont.hasOutput) {
+              break;
+            }
+            curKey = retry429.key;
           }
         }
-        if (await emitInterruptAsk('上游响应中断')) {
+        // 上游要求历史里的 assistant 消息都带回 reasoning_content(thinking 模型),
+        // 客户端回传历史时通常不带 → 补齐占位后重发一次。
+        // 该错误在首个事件就返回(尚未产出任何内容),所以重发不会让客户端收到重复内容。
+        if (reasoningRepair != null &&
+            !translator.hasOutput &&
+            isMissingReasoningContentError(
+              body is Map ? Map<String, dynamic>.from(body) : null,
+            )) {
+          log.warn('上游要求历史 assistant 消息回传 reasoning_content,补齐后重发');
+          final repaired = await reasoningRepair();
+          if (repaired != null && repaired.ok && repaired.response != null) {
+            final cont = OpenAiSseTranslator(model, completionId, created);
+            var repairFailed = false;
+            try {
+              await pumpLines(
+                repaired.response!,
+                makeOnLine(cont),
+                idle: streamIdleTimeout,
+                hardIdle: effectiveStreamHardIdleTimeout,
+                shouldAbort: isClientGone,
+                onIdle: (quiet) => log.info(
+                  '补齐 reasoning_content 后重发上游静默 ${quiet.inSeconds}s,'
+                  '继续保活等待 (/v1/chat/completions)',
+                ),
+              );
+            } on _ClientGoneAbort {
+              endReason = 'client-gone';
+              return;
+            } on TimeoutException {
+              repairFailed = true;
+            } catch (e) {
+              log.warn('补齐 reasoning_content 后重发读取失败: $e');
+              repairFailed = true;
+            }
+            if (!repairFailed &&
+                cont.upstreamError == null &&
+                cont.incompleteDetail() == null) {
+              translator = cont;
+              log.warn('补齐 reasoning_content 后重发成功,已接续输出');
+            }
+          }
+        }
+        // 重发成功后不再走错误下发分支。
+        if (translator.upstreamError != null) {
+          // 网关/服务端临时错误(流内 504/503/502):先自动续跑重试,失败再降级审批/报错。
+          // 429 已在上方按「免费换模型 / 付费换 Key」处理过,这里不再立即续;
+          // 其余 4xx 同样不续(重发大概率复现)。
+          if (isRetryableStreamUpstreamError(upstreamErr)) {
+            final r = await tryAutoResume(why: 'upstream-${upstreamErr['status']}');
+            if (r != null && r.closed) {
+              failedRequests++;
+              endReason = 'auto-resume(upstream-error)';
+              return;
+            }
+            if (r != null && r.held != null) {
+              final ok = await finishWithHeld(r.held!);
+              if (ok) {
+                successRequests++;
+                endReason = 'finish-ask(resumed-upstream-error)';
+              } else {
+                endReason = 'finish-ask-gone(resumed-upstream-error)';
+              }
+              return;
+            }
+            if (writer.clientGone) {
+              endReason = 'upstream-error-resume-gone';
+              return;
+            }
+          }
+          if (await emitInterruptAsk('上游响应中断')) {
+            failedRequests++;
+            endReason = 'interrupt-ask(upstream-error)';
+            return;
+          }
+          await writeOut('data: ${jsonEncode({
+            'error': body is Map && body['error'] is Map
+                ? body['error']
+                : {'message': '$body', 'type': 'upstream_error'},
+            'retry_after': body is Map ? (body['retry_after'] ?? 10) : 10,
+          })}\n\n');
+          await writeOut(translator.doneEvent);
           failedRequests++;
-          endReason = 'interrupt-ask(upstream-error)';
+          endReason = 'upstream-error-event';
           return;
         }
-        await writeOut('data: ${jsonEncode({
-          'error': body is Map && body['error'] is Map
-              ? body['error']
-              : {'message': '$body', 'type': 'upstream_error'},
-          'retry_after': body is Map ? (body['retry_after'] ?? 10) : 10,
-        })}\n\n');
-        await writeOut(translator.doneEvent);
-        failedRequests++;
-        endReason = 'upstream-error-event';
-        return;
       }
 
       final incomplete = translator.incompleteDetail();
@@ -2064,8 +2325,10 @@ class ProxyServer {
     UpstreamResult result,
     String model,
     String completionId,
-    int created,
-  ) async {    var fullText = '';
+    int created, {
+    Future<UpstreamResult?> Function()? reasoningRepair,
+  }) async {
+    var fullText = '';
     var reasoningContent = '';
     List<Map<String, dynamic>>? toolCalls;
     var finishReason = 'stop';
@@ -2139,6 +2402,90 @@ class ProxyServer {
         'toolCalls=${toolCalls?.length ?? 0} finish=$finishReason '
         'sawFinish=$sawFinish upstreamError=${upstreamError == null ? '-' : 'yes'} '
         'text="${fullText.length > 120 ? '${fullText.substring(0, 120)}…' : fullText}"');
+
+    if (upstreamError != null) {
+      // 上游要求历史里的 assistant 消息都带回 reasoning_content(thinking 模型),
+      // 客户端回传历史时通常不带 → 补齐占位后重发一次。
+      final errBody = upstreamError!['body'];
+      if (reasoningRepair != null &&
+          isMissingReasoningContentError(
+          errBody is Map ? Map<String, dynamic>.from(errBody) : null,
+        )) {
+        log.warn('上游要求历史 assistant 消息回传 reasoning_content,补齐后重发');
+        final repaired = await reasoningRepair();
+        if (repaired != null && repaired.ok && repaired.response != null) {
+          fullText = '';
+          reasoningContent = '';
+          toolCalls = null;
+          finishReason = 'stop';
+          sawFinish = false;
+          usage = null;
+          upstreamError = null;
+          try {
+            await pumpLines(repaired.response!, (line) async {
+              final trimmed = line.trim();
+              if (trimmed.isEmpty || trimmed == '[DONE]') return;
+              Map<String, dynamic> event;
+              try {
+                final decoded = jsonDecode(trimmed);
+                if (decoded is! Map<String, dynamic>) return;
+                event = decoded;
+              } catch (_) {
+                return;
+              }
+              switch (event['type']) {
+                case 'text-delta':
+                  fullText += (event['text'] ?? '').toString();
+                  break;
+                case 'reasoning-delta':
+                  reasoningContent += (event['text'] ?? '').toString();
+                  break;
+                case 'tool-call':
+                  toolCalls ??= <Map<String, dynamic>>[];
+                  final rawInput = event['input'];
+                  toolCalls!.add({
+                    'id': (event['toolCallId'] ?? '').toString().isNotEmpty
+                        ? event['toolCallId'].toString()
+                        : 'call_${newUuid().substring(0, 8)}',
+                    'type': 'function',
+                    'function': {
+                      'name': (event['toolName'] ?? '').toString(),
+                      'arguments': rawInput is String
+                          ? rawInput
+                          : jsonEncode(rawInput ?? {}),
+                    },
+                  });
+                  break;
+                case 'finish-step':
+                case 'finish':
+                  sawFinish = true;
+                  finishReason = mapFinishReason(event['finishReason'] ?? 'stop');
+                  final u = event['totalUsage'] ?? event['usage'];
+                  if (u is Map) usage = Map<String, dynamic>.from(u);
+                  break;
+                case 'error':
+                  final mapped = mapCcEventError(event);
+                  upstreamError = {'status': mapped.status, 'body': mapped.body};
+                  break;
+                default:
+                  break;
+              }
+            }, idle: nonStreamIdleTimeout);
+          } on TimeoutException catch (_) {
+            res.headers.set('Retry-After', '5');
+            await _json(res, 429, {
+              'error': {
+                'message': 'Response timeout - request timed out',
+                'type': 'rate_limit_error',
+              },
+              'retry_after': 5,
+            });
+            failedRequests++;
+            return;
+          }
+        }
+      }
+    }
 
     if (upstreamError != null) {
       final e = upstreamError!;

@@ -157,6 +157,21 @@ mapCcError(int ccStatus, String? ccBody) {
   );
 }
 
+/// 上游「历史 assistant 消息缺 reasoning_content」校验错误。
+///
+/// thinking 模型要求:请求历史里每条 assistant 消息都带回 reasoning_content,
+/// 否则整轮 400:
+///   Missing required parameter: 'messages[N].reasoning_content'. ...
+/// 客户端(IDE)回传历史时常把思考内容丢掉,命中后可用占位补齐再重发。
+bool isMissingReasoningContentError(Map<String, dynamic>? body) {
+  if (body == null) return false;
+  final err = body['error'];
+  final msg = (err is Map ? err['message'] : null)?.toString() ?? '';
+  return msg.contains('reasoning_content') &&
+      (msg.contains('Missing required parameter') ||
+          msg.contains('needs the reasoning of every earlier assistant message'));
+}
+
 /// CC 流内 error 事件 → 下游错误。上游 error 事件可能自带 statusCode /
 /// isRetryable,以及 `<NNN>` 前缀的 message —— 丢了 statusCode 会把 429/503
 /// 这类「该退避重试」的信号抹平成 502。

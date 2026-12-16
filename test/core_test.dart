@@ -224,6 +224,108 @@ void main() {
       final system = (body['params'] as Map)['system'] as List;
       expect(system.last['cache_control'], {'type': 'ephemeral'});
     });
+
+    test('assistant 思考内容:多种客户端写法都归一成 reasoning 块', () {
+      // thinking 模型要求历史里的 assistant 消息都带回 reasoning_content,
+      // 客户端写法不一,任一形态都要能透传,否则上游整轮 400。
+      final shapes = <String, Map<String, dynamic>>{
+        'reasoning_content 字符串': {
+          'role': 'assistant',
+          'content': 'a1',
+          'reasoning_content': 'r1',
+        },
+        'reasoning_content 块数组': {
+          'role': 'assistant',
+          'content': 'a1',
+          'reasoning_content': [
+            {'type': 'text', 'text': 'r1'},
+          ],
+        },
+        'reasoning 字段': {
+          'role': 'assistant',
+          'content': 'a1',
+          'reasoning': 'r1',
+        },
+        'content 里 reasoning 块': {
+          'role': 'assistant',
+          'content': [
+            {'type': 'reasoning', 'text': 'r1'},
+            {'type': 'text', 'text': 'a1'},
+          ],
+        },
+        'content 里 thinking 块(Anthropic 风格)': {
+          'role': 'assistant',
+          'content': [
+            {'type': 'thinking', 'thinking': 'r1'},
+            {'type': 'text', 'text': 'a1'},
+          ],
+        },
+      };
+      for (final entry in shapes.entries) {
+        final body = envelope({
+          'model': 'm',
+          'messages': [
+            {'role': 'user', 'content': 'hi'},
+            entry.value,
+            {'role': 'user', 'content': 'again'},
+          ],
+        });
+        final messages = (body['params'] as Map)['messages'] as List;
+        final parts = messages[1]['content'] as List;
+        expect(parts[0]['type'], 'reasoning', reason: entry.key);
+        expect(parts[0]['text'], 'r1', reason: entry.key);
+        expect(parts[1]['type'], 'text', reason: entry.key);
+        expect(parts[1]['text'], 'a1', reason: entry.key);
+      }
+    });
+
+    test('assistant 无思考内容时不凭空生成 reasoning 块', () {
+      final body = envelope({
+        'model': 'm',
+        'messages': [
+          {
+            'role': 'assistant',
+            'content': 'a1',
+          },
+        ],
+      });
+      final messages = (body['params'] as Map)['messages'] as List;
+      final parts = messages[0]['content'] as List;
+      expect(parts.length, 1);
+      expect(parts[0]['type'], 'text');
+    });
+
+    test('backfillAssistantReasoning 只给缺思考内容的 assistant 补占位', () {
+      final filled = backfillAssistantReasoning([
+        {'role': 'user', 'content': 'hi'},
+        {'role': 'assistant', 'content': 'a1'},
+        {
+          'role': 'assistant',
+          'content': 'a2',
+          'reasoning_content': '真实思考',
+        },
+      ]);
+      expect(filled[0], {'role': 'user', 'content': 'hi'});
+      expect((filled[1] as Map)['reasoning_content'], kMissingReasoningPlaceholder);
+      // 客户端已带回的真实思考内容必须原样保留
+      expect((filled[2] as Map)['reasoning_content'], '真实思考');
+    });
+
+    test('needsReasoningBackfill 识别缺思考内容的历史', () {
+      expect(
+        needsReasoningBackfill([
+          {'role': 'assistant', 'content': 'a1'},
+        ]),
+        isTrue,
+      );
+      expect(
+        needsReasoningBackfill([
+          {'role': 'assistant', 'content': 'a1', 'reasoning_content': 'r'},
+        ]),
+        isFalse,
+      );
+      expect(needsReasoningBackfill([{'role': 'user', 'content': 'hi'}]), isFalse);
+    });
   });
 
   group('设备的指纹派生', () {
@@ -297,6 +399,26 @@ void main() {
         'error': {'message': 'boom', 'statusCode': 503},
       });
       expect(r2.status, 503);
+    });
+
+    test('识别「历史缺 reasoning_content」校验错误', () {
+      final mapped = mapCcEventError({
+        'error': {
+          'message': "Missing required parameter: 'messages[2].reasoning_content'. "
+              'This model needs the reasoning of every earlier assistant message: '
+              "send back the 'reasoning_content' returned with that message. "
+              "If 'reasoning_content' is not available, consider starting a new "
+              'session or conversation history.',
+          'statusCode': 400,
+        },
+      });
+      expect(isMissingReasoningContentError(mapped.body), isTrue);
+      // 其它 400 不能被误判成「缺思考内容」→ 否则会走补齐重发。
+      final other = mapCcEventError({
+        'error': {'message': 'context length exceeded', 'statusCode': 400},
+      });
+      expect(isMissingReasoningContentError(other.body), isFalse);
+      expect(isMissingReasoningContentError(null), isFalse);
     });
 
     test('finishReason 归一化', () {

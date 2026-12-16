@@ -24,6 +24,10 @@ class FakeCc {
   /// 用于验证 CommandFree 429 自动换模型。
   final Map<String, int>? statusByModel;
 
+  /// 按 /v1/generate 调用序号返回不同的 NDJSON(每次调用取一个,取完用最后一个)。
+  /// 用于验证「首次失败 → 重发成功」这类自愈路径。
+  final List<List<String>> ndjsonByCall = [];
+
   late final HttpServer server;
   int requests = 0;
   final List<String> paths = [];
@@ -70,7 +74,13 @@ class FakeCc {
     }
     res.statusCode = 200;
     res.headers.contentType = ContentType('application', 'x-ndjson', charset: 'utf-8');
-    res.write((ndjson ?? defaultNdjson).join('\n'));
+    final seq = ndjsonByCall;
+    // 第 n 次 /v1/generate 调用取 seq[n](超出则沿用最后一个)。
+    final callIndex = paths.where((p) => p == '/v1/generate').length - 1;
+    final body = seq.isEmpty
+        ? (ndjson ?? defaultNdjson)
+        : seq[callIndex.clamp(0, seq.length - 1)];
+    res.write(body.join('\n'));
     await res.close();
   }
 
@@ -371,6 +381,133 @@ void main() {
     expect(text, contains('"finish_reason":"tool_calls"'));
     expect(text, contains('data: [DONE]'));
     expect(text, isNot(contains('rate_limit_error')));
+  });
+
+  test('chat/completions 流式:缺 reasoning_content 被上游拒 → 补齐后重发成功', () async {
+    // 回归:thinking 模型要求历史里的 assistant 消息都带回 reasoning_content,
+    // 客户端(IDE)回传历史时通常不带 → 上游整轮 400,表现为「上游流内错误」。
+    // 代理应识别该错误并补齐占位后重发一次,而不是把错误透给客户端。
+    const missingReasoningError =
+        '{"type":"error","error":{"type":"server_error",'
+        '"message":"Missing required parameter: \'messages[2].reasoning_content\'. '
+        'This model needs the reasoning of every earlier assistant message: '
+        'send back the \'reasoning_content\' returned with that message. '
+        'If \'reasoning_content\' is not available, consider starting a new '
+        'session or conversation history.","statusCode":400}}';
+    final fake = FakeCc();
+    await fake.start();
+    addTearDown(fake.stop);
+    // 首次请求(历史缺思考内容)→ 上游报错;补齐重发 → 正常返回。
+    fake.ndjsonByCall.add([missingReasoningError]);
+    fake.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"text-delta","text":"补齐后正常回复"}',
+      '{"type":"finish","finishReason":"stop",'
+          '"totalUsage":{"inputTokens":10,"outputTokens":3}}',
+    ]);
+    final s = await startProxy(fake, pool);
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'reflection/beam-contributor:free',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+          {'role': 'assistant', 'content': '上一轮回复'},
+          {'role': 'user', 'content': 'again'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    // 客户端应拿到正常内容,而不是上游的 400 报错。
+    expect(text, contains('补齐后正常回复'));
+    expect(text, isNot(contains('Missing required parameter')));
+    expect(text, contains('data: [DONE]'));
+    // 上游被调用了两次:首次报错 + 补齐后重发。
+    expect(fake.generateCount, 2);
+    // 重发时历史里的 assistant 消息必须带上 reasoning_content。
+    final repaired = jsonDecode(fake.seenBodies.last) as Map<String, dynamic>;
+    final params = repaired['params'] as Map<String, dynamic>;
+    final msgs = params['messages'] as List;
+    final assistantParts = msgs[1]['content'] as List;
+    expect(assistantParts[0]['type'], 'reasoning');
+    expect(assistantParts[0]['text'], isNotEmpty);
+  });
+
+  test('chat/completions 非流式:缺 reasoning_content 被上游拒 → 补齐后重发成功', () async {
+    const missingReasoningError =
+        '{"type":"error","error":{"type":"server_error",'
+        '"message":"Missing required parameter: \'messages[2].reasoning_content\'. '
+        'This model needs the reasoning of every earlier assistant message.",'
+        '"statusCode":400}}';
+    final fake = FakeCc();
+    await fake.start();
+    addTearDown(fake.stop);
+    fake.ndjsonByCall.add([missingReasoningError]);
+    fake.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"text-delta","text":"非流式补齐成功"}',
+      '{"type":"finish","finishReason":"stop",'
+          '"totalUsage":{"inputTokens":10,"outputTokens":3}}',
+    ]);
+    final s = await startProxy(fake, pool);
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'reflection/beam-contributor:free',
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+          {'role': 'assistant', 'content': '上一轮回复'},
+          {'role': 'user', 'content': 'again'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final body = jsonDecode(await res.transform(const Utf8Decoder()).join())
+        as Map<String, dynamic>;
+    final message = (body['choices'][0] as Map)['message'] as Map;
+    expect(message['content'], '非流式补齐成功');
+    expect(fake.generateCount, 2);
+  });
+
+  test('chat/completions 流式:其它 400 不会被误当成缺思考内容而重发', () async {
+    // 回归:补齐重发只针对「缺 reasoning_content」;其它 400(如上下文超限)
+    // 必须原样透出,否则会白白多打一次上游。
+    final fakeErr = FakeCc(ndjson: [
+      '{"type":"start"}',
+      '{"type":"error","error":{"message":"context length exceeded",'
+          '"statusCode":400}}',
+    ]);
+    await fakeErr.start();
+    addTearDown(fakeErr.stop);
+    final s = await startProxy(fakeErr, pool);
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'deepseek/deepseek-v4-flash',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+          {'role': 'assistant', 'content': '上一轮回复'},
+          {'role': 'user', 'content': 'again'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('context length exceeded'));
+    // 只打了一次上游(没有补齐重发)。
+    expect(fakeErr.generateCount, 1);
   });
 
   test('chat/completions 流式:正常 finish=stop 零工具调用改成假审批,不断流', () async {
@@ -710,6 +847,246 @@ void main() {
     expect(body['error']['type'], 'rate_limit_error');
     expect(fake2.generateCount, 2, reason: '两个候选各尝试一次后才失败');
     expect(s2.stats()['requests']['modelSwitches'], 1);
+  });
+
+  test('chat/completions 流式:付费模型流内 429 → 换 Key 重发成功', () async {
+    // 回归:付费组配额用尽时上游先回 200、再在流内发 429 error 事件。
+    // 代理应把当前 Key 标记限流冷却,换另一个未冷却 Key 重发原请求,
+    // 而不是把 429 直接透给客户端。
+    final fake429 = FakeCc();
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"error","error":{"message":"<429> rate limited"}}',
+    ]);
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"text-delta","text":"换key后成功"}',
+      '{"type":"finish","finishReason":"stop",'
+          '"totalUsage":{"inputTokens":5,"outputTokens":3}}',
+    ]);
+    await fake429.start();
+    addTearDown(fake429.stop);
+    final pool2 = KeyPool();
+    final keyA = KeyInfo('user_429_a');
+    final keyB = KeyInfo('user_429_b');
+    pool2.add(keyA);
+    pool2.add(keyB);
+    final s = await startProxy(fake429, pool2);
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'deepseek/deepseek-v4-flash',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('换key后成功'));
+    expect(text, contains('data: [DONE]'));
+    expect(text, isNot(contains('rate_limit_error')));
+    expect(fake429.generateCount, 2, reason: '首次流内 429 + 换 Key 重发');
+    expect(keyA.rateLimited, 1);
+    expect(keyA.isBlocked, true);
+    expect(keyB.ok, 1);
+  });
+
+  test('chat/completions 流式:免费模型流内 429 → 优先换另一个候选模型', () async {
+    // 免费模型多为模型级限流:流内 429 先在别名候选里换一个没试过的模型
+    // (不烧 Key 配额),虚拟模型指向 / 停靠下标 / 切换计数一并更新。
+    final fake429 = FakeCc();
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"error","error":{"message":"<429> rate limited"}}',
+    ]);
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"text-delta","text":"换模型后成功"}',
+      '{"type":"finish","finishReason":"stop",'
+          '"totalUsage":{"inputTokens":5,"outputTokens":3}}',
+    ]);
+    await fake429.start();
+    addTearDown(fake429.stop);
+    final pool2 = KeyPool();
+    final key = KeyInfo('user_free_429');
+    pool2.add(key);
+    final virtualModels = <String, String>{'CommandFree': 'meta/model-a:free'};
+    final options = <String, List<String>>{
+      'CommandFree': ['meta/model-a:free', 'meta/model-b:free'],
+    };
+    final active = <String, int>{'CommandFree': 0};
+    final s = await startProxy(
+      fake429,
+      pool2,
+      virtualModels: virtualModels,
+      switchOptionsByAlias: options,
+      switchActiveByAlias: active,
+    );
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'CommandFree',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('换模型后成功'));
+    expect(text, contains('data: [DONE]'));
+    expect(text, isNot(contains('rate_limit_error')));
+    expect(fake429.generateCount, 2);
+    // 换模型不烧 Key:不限流、不冷却
+    expect(key.rateLimited, 0);
+    expect(key.isBlocked, false);
+    expect(virtualModels['CommandFree'], 'meta/model-b:free');
+    expect(active['CommandFree'], 1);
+    expect(s.stats()['requests']['modelSwitches'], 1);
+  });
+
+  test('chat/completions 流式:免费候选全部流内 429 → 降级换 Key 重发', () async {
+    // 免费模型优先换模型;候选试完后落到换 Key 策略,两段衔接不断链。
+    final fake429 = FakeCc();
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"error","error":{"message":"<429> rate limited"}}',
+    ]);
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"error","error":{"message":"<429> rate limited"}}',
+    ]);
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"text-delta","text":"换key后成功"}',
+      '{"type":"finish","finishReason":"stop",'
+          '"totalUsage":{"inputTokens":5,"outputTokens":3}}',
+    ]);
+    await fake429.start();
+    addTearDown(fake429.stop);
+    final pool2 = KeyPool();
+    final keyA = KeyInfo('user_429_free_a');
+    final keyB = KeyInfo('user_429_free_b');
+    pool2.add(keyA);
+    pool2.add(keyB);
+    final virtualModels = <String, String>{'CommandFree': 'meta/model-a:free'};
+    final options = <String, List<String>>{
+      'CommandFree': ['meta/model-a:free', 'meta/model-b:free'],
+    };
+    final active = <String, int>{'CommandFree': 0};
+    final s = await startProxy(
+      fake429,
+      pool2,
+      virtualModels: virtualModels,
+      switchOptionsByAlias: options,
+      switchActiveByAlias: active,
+    );
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'CommandFree',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('换key后成功'));
+    expect(text, contains('data: [DONE]'));
+    // 初始模型 + 2 个候选都 429 后,换 Key 重发成功:共 3 次生成请求
+    expect(fake429.generateCount, 3);
+    expect(virtualModels['CommandFree'], 'meta/model-b:free');
+    expect(s.stats()['requests']['modelSwitches'], 1);
+    // 轮询顺序:第 1/3 次用 keyA,第 2 次(候选模型 b)用 keyB → 冷却的是 keyB
+    expect(keyB.rateLimited, 1, reason: '第二个候选模型流内 429 的 Key 已冷却');
+    expect(keyB.isBlocked, true);
+    // keyA 两次 HTTP 200(首次 + 换 Key 重发)都计 ok——流内错误不影响 200 计数
+    expect(keyA.ok, 2);
+  });
+
+  test('chat/completions 流式:单 Key 流内 429 → 无 Key 可换,保持错误透出', () async {
+    // 单 Key 换无可换:不做重发,按原错误路径把 rate_limit_error 透给客户端。
+    final fake429 = FakeCc();
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"error","error":{"message":"<429> rate limited"}}',
+    ]);
+    await fake429.start();
+    addTearDown(fake429.stop);
+    final pool2 = KeyPool();
+    pool2.add(KeyInfo('user_429_single'));
+    final s = await startProxy(fake429, pool2);
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'deepseek/deepseek-v4-flash',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('"type":"rate_limit_error"'));
+    expect(text, contains('data: [DONE]'));
+    expect(fake429.generateCount, 1, reason: '单 Key 不做流内 429 重发');
+  });
+
+  test('chat/completions 流式:全部 Key 流内 429 → 降级错误路径', () async {
+    // 多 Key 但每个都流内 429:逐个标记冷却后无 Key 可换,最终把错误透出。
+    final fake429 = FakeCc();
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"error","error":{"message":"<429> rate limited"}}',
+    ]);
+    await fake429.start();
+    addTearDown(fake429.stop);
+    final pool2 = KeyPool();
+    final keyA = KeyInfo('user_429_all_a');
+    final keyB = KeyInfo('user_429_all_b');
+    pool2.add(keyA);
+    pool2.add(keyB);
+    final s = await startProxy(fake429, pool2);
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'deepseek/deepseek-v4-flash',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('"type":"rate_limit_error"'));
+    expect(text, contains('data: [DONE]'));
+    // 首次 + 换一次 Key,之后无 Key 可换即停
+    expect(fake429.generateCount, 2);
+    expect(keyA.rateLimited, 1);
+    expect(keyA.isBlocked, true);
+    expect(keyB.rateLimited, 1);
   });
 
   test('模型记录:每天凌晨 12:00(00:00)重置计数', () async {

@@ -306,8 +306,8 @@ Map<String, dynamic> buildCcRequest(
       final parts = <Map<String, dynamic>>[];
       // 思考内容必须回传:CC 在 thinking 模式下校验 reasoning 是否随历史带回。
       // 次序:[reasoning, text, tool-call],reasoning 在最前。
-      final reasoning = msg['reasoning_content'];
-      if (reasoning is String && reasoning.isNotEmpty) {
+      final reasoning = extractAssistantReasoning(Map<String, dynamic>.from(msg));
+      if (reasoning != null) {
         parts.add({'type': 'reasoning', 'text': reasoning});
       }
       final content = msg['content'];
@@ -318,9 +318,9 @@ Map<String, dynamic> buildCcRequest(
           if (part is! Map) continue;
           if (part['type'] == 'text') {
             parts.add(Map<String, dynamic>.from(part));
-          } else if (part['type'] == 'reasoning' && reasoning == null) {
-            parts.add(Map<String, dynamic>.from(part));
           }
+          // reasoning / thinking 块已由 extractAssistantReasoning 统一提取,
+          // 不再原样透传(客户端可能用 thinking / summary 等别名,原样发上游会被丢掉)。
         }
       }
       if (msg['tool_calls'] is List) {
@@ -477,4 +477,88 @@ int _clampMaxTokens(dynamic maxTokens) {
   final n = maxTokens is int ? maxTokens : int.tryParse('${maxTokens ?? ''}');
   final base = (n != null && n > 0) ? n : CcDefaults.defaultMaxTokens;
   return base > CcDefaults.maxTokensCap ? CcDefaults.maxTokensCap : base;
+}
+
+/// 从 assistant 消息里提取思考内容(兼容各客户端的多种写法)。
+///
+/// 客户端回传历史时的思考内容写法不统一:
+///   · reasoning_content: "..."              (OpenAI 风格字符串)
+///   · reasoning_content: [{text: "..."}]    (块数组)
+///   · reasoning: "..."                      (OpenRouter 风格)
+///   · content: [{type: "reasoning", ...}]   (内容块形式)
+///   · content: [{type: "thinking", ...}]    (Anthropic 风格)
+/// 任意一种都能取到就返回拼接后的文本,取不到返回 null。
+String? extractAssistantReasoning(Map<String, dynamic> msg) {
+  final direct = _reasoningTextOf(msg['reasoning_content']);
+  if (direct != null) return direct;
+  final alt = _reasoningTextOf(msg['reasoning']);
+  if (alt != null) return alt;
+  final content = msg['content'];
+  if (content is List) {
+    final buf = StringBuffer();
+    for (final part in content) {
+      if (part is! Map) continue;
+      final type = part['type'];
+      if (type != 'reasoning' && type != 'thinking') continue;
+      final t = _reasoningTextOf(part['text'] ?? part['thinking'] ?? part['content']);
+      if (t != null) buf.write(t);
+    }
+    final s = buf.toString();
+    if (s.isNotEmpty) return s;
+  }
+  return null;
+}
+
+/// 思考内容字段 → 纯文本(字符串直接用;块数组按 text/thinking/content 拼接)。
+String? _reasoningTextOf(dynamic v) {
+  if (v == null) return null;
+  if (v is String) {
+    final s = v.trim();
+    return s.isEmpty ? null : v;
+  }
+  if (v is List) {
+    final buf = StringBuffer();
+    for (final e in v) {
+      final t = _reasoningTextOf(e);
+      if (t != null) buf.write(t);
+    }
+    final s = buf.toString();
+    return s.isEmpty ? null : s;
+  }
+  if (v is Map) {
+    final t = _reasoningTextOf(v['text'] ?? v['thinking'] ?? v['content']);
+    if (t != null) return t;
+  }
+  return null;
+}
+
+/// 客户端回传历史时缺失的思考内容,用这段占位。
+///
+/// 上游(thinking 模型)要求「历史里每条 assistant 消息都带回 reasoning_content」,
+/// 客户端把思考内容丢掉时整轮 400;用占位补齐能让对话继续。
+/// 占位必须是**非空**文本:空串会被上游判为「没带」。
+const String kMissingReasoningPlaceholder = '(reasoning omitted)';
+
+/// 给历史里缺思考内容的 assistant 消息补占位(客户端已带回的保持原样)。
+///
+/// 返回新的消息列表;原列表不变。
+List<dynamic> backfillAssistantReasoning(List<dynamic>? messages) {
+  if (messages == null) return const [];
+  return messages.map((m) {
+    if (m is! Map || m['role'] != 'assistant') return m;
+    final msg = Map<String, dynamic>.from(m);
+    if (extractAssistantReasoning(msg) != null) return m;
+    msg['reasoning_content'] = kMissingReasoningPlaceholder;
+    return msg;
+  }).toList();
+}
+
+/// 历史里是否存在「assistant 消息缺思考内容」(需要补占位重发)。
+bool needsReasoningBackfill(List<dynamic>? messages) {
+  if (messages == null) return false;
+  for (final m in messages) {
+    if (m is! Map || m['role'] != 'assistant') continue;
+    if (extractAssistantReasoning(Map<String, dynamic>.from(m)) == null) return true;
+  }
+  return false;
 }
