@@ -634,8 +634,9 @@ class ProxyServer {
   String _sessionDerivationKey() => apiKey;
 
   ({List<int> bytes, String? alias}) _applyVirtualModel(List<int> body) {
-    if (body.isEmpty || virtualModels.isEmpty)
+    if (body.isEmpty || virtualModels.isEmpty) {
       return (bytes: body, alias: null);
+    }
     try {
       final text = utf8.decode(body);
       if (!text.contains('"model"')) return (bytes: body, alias: null);
@@ -3262,8 +3263,9 @@ class ProxyServer {
     if (retryAfter != null) body['retry_after'] = retryAfter;
     res.statusCode = status;
     res.headers.contentType = ContentType.json;
-    if (retryAfter != null)
+    if (retryAfter != null) {
       res.headers.set('Retry-After', retryAfter.toString());
+    }
     res.write(jsonEncode(body));
     await res.close();
   }
