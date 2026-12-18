@@ -38,6 +38,31 @@ void main() {
       expect(k.isBlocked, false);
     });
 
+    test('429 长冷却不再截断 120s(5 小时窗口)', () {
+      final pool = KeyPool();
+      final k = KeyInfo('user_abc123');
+      pool.add(k);
+      pool.markRateLimited(k, retryAfter: const Duration(hours: 5));
+      expect(k.isBlocked, true);
+      expect(k.cooldownSeconds, greaterThan(4 * 3600));
+    });
+
+    test('resetRateLimits 清冷却标记与 429 计数', () {
+      final pool = KeyPool();
+      final a = KeyInfo('user_aaa');
+      final b = KeyInfo('user_bbb');
+      pool.add(a);
+      pool.add(b);
+      pool.markRateLimited(a, retryAfter: const Duration(days: 7));
+      b.rateLimited = 2;
+      expect(pool.resetRateLimits(), 2);
+      expect(a.isBlocked, false);
+      expect(a.rateLimited, 0);
+      expect(b.rateLimited, 0);
+      // 无记录时再重置返回 0
+      expect(pool.resetRateLimits(), 0);
+    });
+
     test('401/403 冷却 10 分钟', () {
       final pool = KeyPool();
       final k = KeyInfo('user_abc123');
@@ -387,6 +412,46 @@ void main() {
       expect(r.body['error']['message'], 'quota used');
       expect(r.body['retry_after'], 30);
       expect(r.retryAfter, 30);
+    });
+
+    test('ccRateLimitCooldown:普通 5h / weekly 7d / month 30d', () {
+      expect(ccRateLimitCooldown(), const Duration(hours: 5));
+      expect(
+        ccRateLimitCooldown(message: '<429> rate limited'),
+        const Duration(hours: 5),
+      );
+      expect(
+        ccRateLimitCooldown(message: '<429> Weekly limit reached'),
+        const Duration(days: 7),
+      );
+      expect(
+        ccRateLimitCooldown(message: 'monthly quota exceeded'),
+        const Duration(days: 30),
+      );
+      // Retry-After 头部比窗口更长时以头部为准,更短仍按窗口
+      expect(
+        ccRateLimitCooldown(retryAfter: const Duration(hours: 9)),
+        const Duration(hours: 9),
+      );
+      expect(
+        ccRateLimitCooldown(retryAfter: const Duration(seconds: 30)),
+        const Duration(hours: 5),
+      );
+    });
+
+    test('errorMessageOf 提取 error.message / message', () {
+      expect(errorMessageOf({'error': {'message': 'boom'}}), 'boom');
+      expect(errorMessageOf({'message': 'top'}), 'top');
+      expect(errorMessageOf(null), isNull);
+      expect(errorMessageOf('not-a-map'), isNull);
+    });
+
+    test('isLimitsMessage:消息含 limit/limits 即视为 limits 限制', () {
+      expect(isLimitsMessage('You have reached your limits'), true);
+      expect(isLimitsMessage('<429> Daily limit exceeded'), true);
+      expect(isLimitsMessage('<429> rate limited'), true);
+      expect(isLimitsMessage('too many requests'), false);
+      expect(isLimitsMessage(null), false);
     });
 
     test('流内 error 事件的 statusCode 不被抹平', () {

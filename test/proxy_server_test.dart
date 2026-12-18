@@ -14,7 +14,7 @@ import 'package:commandcode_server/core/log_store.dart';
 import 'package:commandcode_server/core/proxy_server.dart';
 import 'package:test/test.dart';
 
-class FakeCc {
+class FakeCc implements TunableFake {
   FakeCc({this.status, this.ndjson, this.statusByModel});
 
   int? status;
@@ -28,6 +28,7 @@ class FakeCc {
   /// 用于验证「首次失败 → 重发成功」这类自愈路径。
   final List<List<String>> ndjsonByCall = [];
 
+  @override
   late final HttpServer server;
   int requests = 0;
   final List<String> paths = [];
@@ -896,13 +897,265 @@ void main() {
     expect(keyB.ok, 1);
   });
 
-  test('chat/completions 流式:免费模型流内 429 → 优先换另一个候选模型', () async {
-    // 免费模型多为模型级限流:流内 429 先在别名候选里换一个没试过的模型
-    // (不烧 Key 配额),虚拟模型指向 / 停靠下标 / 切换计数一并更新。
+  test('chat/completions 流式:流内 429 带 weekly 消息 → Key 冷却按 7 天记', () async {
+    // CommandCode 限流是长周期窗口:错误消息带 weekly 时 Key 冷却必须
+    // 记到 7 天(普通 429 记 5 小时),不能再用秒级短冷却。
     final fake429 = FakeCc();
     fake429.ndjsonByCall.add([
       '{"type":"start"}',
-      '{"type":"error","error":{"message":"<429> rate limited"}}',
+      '{"type":"error","error":{"message":"<429> Weekly limit reached"}}',
+    ]);
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"text-delta","text":"换key后成功"}',
+      '{"type":"finish","finishReason":"stop",'
+          '"totalUsage":{"inputTokens":5,"outputTokens":3}}',
+    ]);
+    await fake429.start();
+    addTearDown(fake429.stop);
+    final pool2 = KeyPool();
+    final keyA = KeyInfo('user_429_weekly_a');
+    final keyB = KeyInfo('user_429_weekly_b');
+    pool2.add(keyA);
+    pool2.add(keyB);
+    final s = await startProxy(fake429, pool2);
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'deepseek/deepseek-v4-flash',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('换key后成功'));
+    expect(fake429.generateCount, 2, reason: '首次流内 429 + 换 Key 重发');
+    expect(keyA.rateLimited, 1);
+    final remain = keyA.blockedUntil!.difference(DateTime.now());
+    expect(remain.inMinutes, greaterThan(6 * 24 * 60 - 5), reason: 'weekly 应冷却约 7 天');
+    expect(remain, lessThanOrEqualTo(const Duration(days: 7)));
+  });
+
+  test('chat/completions:free 模型 HTTP 429 limits → 标记模型,候选切换跳过', () async {
+    // free 模型的 429 消息含 limit 字样 → 标记配额受限(次日 00:00 刷新),
+    // 换候选时跳过被标记模型;未带 limits 语义的模型不受影响。
+    final fake429 = FakeCc(statusByModel: {'meta/model-a:free': 429});
+    await fake429.start();
+    addTearDown(fake429.stop);
+    final pool2 = KeyPool();
+    pool2.add(KeyInfo('user_429_limits_http'));
+    final virtualModels = <String, String>{'CommandFree': 'meta/model-a:free'};
+    final options = <String, List<String>>{
+      'CommandFree': ['meta/model-a:free', 'meta/model-b:free'],
+    };
+    final active = <String, int>{'CommandFree': 0};
+    final s = await startProxy(
+      fake429,
+      pool2,
+      virtualModels: virtualModels,
+      switchOptionsByAlias: options,
+      switchActiveByAlias: active,
+    );
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'CommandFree',
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('Hello'));
+    expect(fake429.generateCount, 2, reason: 'model-a 429 → 换 model-b 成功');
+    expect(
+      s.limitedFreeModels.containsKey('meta/model-a:free'),
+      true,
+      reason: '429 消息含 limit 字样应标记模型',
+    );
+    expect(s.limitedFreeModels.containsKey('meta/model-b:free'), false);
+    expect(virtualModels['CommandFree'], 'meta/model-b:free');
+  });
+
+  test('chat/completions:free 模型被标记 limits 后,新请求直接避开不撞 429', () async {
+    final fake429 = FakeCc();
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"error","error":{"message":"<429> You have reached your limits"}}',
+    ]);
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"text-delta","text":"ok"}',
+      '{"type":"finish","finishReason":"stop",'
+          '"totalUsage":{"inputTokens":5,"outputTokens":3}}',
+    ]);
+    await fake429.start();
+    addTearDown(fake429.stop);
+    final pool2 = KeyPool();
+    pool2.add(KeyInfo('user_429_limits_avoid'));
+    final virtualModels = <String, String>{'CommandFree': 'meta/model-a:free'};
+    final options = <String, List<String>>{
+      'CommandFree': ['meta/model-a:free', 'meta/model-b:free'],
+    };
+    final active = <String, int>{'CommandFree': 0};
+    final s = await startProxy(
+      fake429,
+      pool2,
+      virtualModels: virtualModels,
+      switchOptionsByAlias: options,
+      switchActiveByAlias: active,
+    );
+    addTearDown(s.stop);
+
+    // 首次请求:model-a 流内 429(limits)→ 标记 → 换 model-b 成功
+    final res1 = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'CommandFree',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res1.statusCode, 200);
+    await res1.transform(const Utf8Decoder()).join();
+    expect(s.limitedFreeModels.containsKey('meta/model-a:free'), true);
+
+    // 把别名指回被标记模型:新请求应主动切到 model-b,
+    // 不再向 model-a 发必然 429 的请求
+    virtualModels['CommandFree'] = 'meta/model-a:free';
+    final genBefore = fake429.generateCount;
+    final res2 = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'CommandFree',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res2.statusCode, 200);
+    final text2 = await res2.transform(const Utf8Decoder()).join();
+    expect(text2, contains('ok'));
+    expect(
+      fake429.generateCount,
+      genBefore + 1,
+      reason: '主动避开只发一次请求,不撞被标记模型',
+    );
+    final genBodies = <String>[];
+    for (var i = 0; i < fake429.paths.length; i++) {
+      if (fake429.paths[i] == '/v1/generate') genBodies.add(fake429.seenBodies[i]);
+    }
+    expect(genBodies.last, contains('meta/model-b:free'));
+    expect(
+      genBodies.where((b) => b.contains('meta/model-a:free')).length,
+      1,
+      reason: 'model-a 只在首次请求被撞到一次',
+    );
+  });
+
+  test('free 模型探测:流内 limits → 仍受限且不烧 Key 冷却;正常 finish → 恢复', () async {
+    final fakeProbe = FakeCc();
+    fakeProbe.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"error","error":{"message":"<429> You have reached your limits"}}',
+    ]);
+    fakeProbe.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"finish","finishReason":"stop",'
+          '"totalUsage":{"inputTokens":5,"outputTokens":3}}',
+    ]);
+    await fakeProbe.start();
+    addTearDown(fakeProbe.stop);
+    final pool2 = KeyPool();
+    final k = KeyInfo('user_probe_key');
+    pool2.add(k);
+    final s = await startProxy(fakeProbe, pool2);
+    addTearDown(s.stop);
+
+    expect(
+      await s.probeFreeModel('meta/model-a:free'),
+      false,
+      reason: '流内 limits error 事件 → 仍受限',
+    );
+    expect(k.rateLimited, 0, reason: '探测请求不烧 Key 冷却');
+    expect(k.isBlocked, false);
+    expect(
+      await s.probeFreeModel('meta/model-a:free'),
+      true,
+      reason: '正常 finish → 已恢复',
+    );
+  });
+
+  test('free 模型探测:HTTP 429 limits → 仍受限,Key 不标记', () async {
+    final fakeProbe = FakeCc(status: 429);
+    await fakeProbe.start();
+    addTearDown(fakeProbe.stop);
+    final pool2 = KeyPool();
+    final k = KeyInfo('user_probe_key2');
+    pool2.add(k);
+    final s = await startProxy(fakeProbe, pool2);
+    addTearDown(s.stop);
+    expect(await s.probeFreeModel('meta/model-a:free'), false);
+    expect(k.rateLimited, 0, reason: '探测请求不标记 Key 冷却');
+    expect(k.isBlocked, false);
+  });
+
+  test('limits 标记探测轮:恢复移除标记,仍受限保留标记', () async {
+    // 已恢复:默认 200 + 正常 finish → 标记移除
+    final fakeOk = FakeCc();
+    await fakeOk.start();
+    addTearDown(fakeOk.stop);
+    final poolA = KeyPool()..add(KeyInfo('user_probe_round_a'));
+    final sA = await startProxy(fakeOk, poolA);
+    addTearDown(sA.stop);
+    sA.limitedFreeModels['meta/model-a:free'] =
+        DateTime.now().add(const Duration(hours: 5));
+    await sA.probeLimitedFreeModels();
+    expect(sA.limitedFreeModels, isEmpty, reason: '探测恢复后应移除标记');
+
+    // 仍受限:流内 limits error → 保留标记(转每 15 分钟探测)
+    final fakeLim = FakeCc();
+    fakeLim.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"error","error":{"message":"<429> daily limits reached"}}',
+    ]);
+    await fakeLim.start();
+    addTearDown(fakeLim.stop);
+    final poolB = KeyPool()..add(KeyInfo('user_probe_round_b'));
+    final sB = await startProxy(fakeLim, poolB);
+    addTearDown(sB.stop);
+    sB.limitedFreeModels['meta/model-b:free'] =
+        DateTime.now().add(const Duration(hours: 5));
+    await sB.probeLimitedFreeModels();
+    expect(
+      sB.limitedFreeModels.containsKey('meta/model-b:free'),
+      true,
+      reason: '仍受限时标记应保留',
+    );
+  });
+
+  test('chat/completions 流式:免费模型流内普通 429(无 limits 字样)→ 优先换另一个候选模型', () async {
+    // 不带 limits 字样的免费模型普通限流:仍优先在别名候选里换一个没试过
+    // 的模型(不烧 Key 配额),虚拟模型指向 / 停靠下标 / 切换计数一并更新。
+    final fake429 = FakeCc();
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"error","error":{"message":"<429> too many requests"}}',
     ]);
     fake429.ndjsonByCall.add([
       '{"type":"start"}',
@@ -954,8 +1207,9 @@ void main() {
     expect(s.stats()['requests']['modelSwitches'], 1);
   });
 
-  test('chat/completions 流式:免费候选全部流内 429 → 降级换 Key 重发', () async {
-    // 免费模型优先换模型;候选试完后落到换 Key 策略,两段衔接不断链。
+  test('chat/completions 流式:免费模型流内 limits 429 → 按 Key 标记,池用尽标记模型后换模型', () async {
+    // limits 是按 Key 的配额:先给撞 429 的 Key 附带冷却标记并换 Key 重试
+    // 同一模型;Key 池用尽才标记模型(次日 00:00 刷新)并切候选模型。
     final fake429 = FakeCc();
     fake429.ndjsonByCall.add([
       '{"type":"start"}',
@@ -1007,15 +1261,134 @@ void main() {
     final text = await res.transform(const Utf8Decoder()).join();
     expect(text, contains('换key后成功'));
     expect(text, contains('data: [DONE]'));
-    // 初始模型 + 2 个候选都 429 后,换 Key 重发成功:共 3 次生成请求
+    // 第 1 次 keyA/model-a 429 → 标记 keyA 换 Key;第 2 次 keyB/model-a
+    // 仍 429 → 标记 keyB,池用尽 → 标记 model-a 并切 model-b;第 3 次成功
     expect(fake429.generateCount, 3);
     expect(virtualModels['CommandFree'], 'meta/model-b:free');
     expect(s.stats()['requests']['modelSwitches'], 1);
-    // 轮询顺序:第 1/3 次用 keyA,第 2 次(候选模型 b)用 keyB → 冷却的是 keyB
-    expect(keyB.rateLimited, 1, reason: '第二个候选模型流内 429 的 Key 已冷却');
+    // 撞 limits 429 的 Key 都按 Key 附带了冷却标记
+    expect(keyA.rateLimited, 1, reason: '第 1 个撞 limits 429 的 Key 已标记');
+    expect(keyB.rateLimited, 1, reason: '第 2 个撞 limits 429 的 Key 已标记');
     expect(keyB.isBlocked, true);
-    // keyA 两次 HTTP 200(首次 + 换 Key 重发)都计 ok——流内错误不影响 200 计数
+    // Key 池用尽后模型才被标记(次日 00:00 刷新)
+    expect(
+      s.limitedFreeModels.containsKey('meta/model-a:free'),
+      true,
+      reason: 'Key 池用尽后应标记模型',
+    );
+    // keyA 两次 HTTP 200(首次 + 第 3 次)都计 ok——流内错误不影响 200 计数
     expect(keyA.ok, 2);
+  });
+
+  test('chat/completions 流式:free 模型流内 429 limits → 换 Key 恢复,不标记模型', () async {
+    // limits 是按 Key 的配额:第一个 Key 撞 limits 后换另一个 Key 重试同一
+    // 模型即成功 → 模型不标记、别名指向不切换。
+    final fake429 = FakeCc();
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"error","error":{"message":"<429> You have reached your limits"}}',
+    ]);
+    fake429.ndjsonByCall.add([
+      '{"type":"start"}',
+      '{"type":"text-delta","text":"换key后成功"}',
+      '{"type":"finish","finishReason":"stop",'
+          '"totalUsage":{"inputTokens":5,"outputTokens":3}}',
+    ]);
+    await fake429.start();
+    addTearDown(fake429.stop);
+    final pool2 = KeyPool();
+    final keyA = KeyInfo('user_429_keytry_a');
+    final keyB = KeyInfo('user_429_keytry_b');
+    pool2.add(keyA);
+    pool2.add(keyB);
+    final virtualModels = <String, String>{'CommandFree': 'meta/model-a:free'};
+    final options = <String, List<String>>{
+      'CommandFree': ['meta/model-a:free', 'meta/model-b:free'],
+    };
+    final active = <String, int>{'CommandFree': 0};
+    final s = await startProxy(
+      fake429,
+      pool2,
+      virtualModels: virtualModels,
+      switchOptionsByAlias: options,
+      switchActiveByAlias: active,
+    );
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'CommandFree',
+        'stream': true,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('换key后成功'));
+    expect(fake429.generateCount, 2, reason: '首个 Key 429 → 换 Key 重试同一模型');
+    // 撞 limits 的 Key 按 Key 附带冷却标记;换 Key 成功的 Key 不受影响
+    expect(keyA.rateLimited, 1);
+    expect(keyA.isBlocked, true);
+    expect(keyB.ok, 1);
+    expect(keyB.isBlocked, false);
+    // 换 Key 即恢复:模型不标记、别名不切换
+    expect(s.limitedFreeModels, isEmpty, reason: 'Key 池未用尽不应标记模型');
+    expect(virtualModels['CommandFree'], 'meta/model-a:free');
+    expect(s.stats()['requests']['modelSwitches'], 0);
+  });
+
+  test('chat/completions:free 模型 HTTP 429 limits → Key 池尚有未冷却 Key 时不标记模型', () async {
+    // 避开模型前先换 Key 尝试:forwardGenerate 内部已逐 Key 重试(撞 429 的
+    // Key 都被冷却标记),池里还有未冷却 Key → 不标记模型,后续请求仍可用
+    // 未冷却 Key 走该模型。
+    final fakeGuard = FakeCc(statusByModel: {'meta/model-a:free': 429});
+    await fakeGuard.start();
+    addTearDown(fakeGuard.stop);
+    final pool2 = KeyPool();
+    for (final name in ['a', 'b', 'c', 'd', 'e']) {
+      pool2.add(KeyInfo('user_429_guard_$name'));
+    }
+    final virtualModels = <String, String>{'CommandFree': 'meta/model-a:free'};
+    final options = <String, List<String>>{
+      'CommandFree': ['meta/model-a:free', 'meta/model-b:free'],
+    };
+    final active = <String, int>{'CommandFree': 0};
+    final s = await startProxy(
+      fakeGuard,
+      pool2,
+      virtualModels: virtualModels,
+      switchOptionsByAlias: options,
+      switchActiveByAlias: active,
+    );
+    addTearDown(s.stop);
+
+    final res = await postJson(
+      client,
+      Uri.parse('http://127.0.0.1:${s.boundPort}/v1/chat/completions'),
+      body: {
+        'model': 'CommandFree',
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+      },
+    );
+    expect(res.statusCode, 200);
+    final text = await res.transform(const Utf8Decoder()).join();
+    expect(text, contains('Hello'));
+    // maxAttempts=4:前 4 个 Key 各撞一次 429 被标记,第 5 个 Key 未冷却
+    expect(fakeGuard.generateCount, 5, reason: '4 次 model-a + 1 次 model-b');
+    expect(
+      s.limitedFreeModels,
+      isEmpty,
+      reason: '池里还有未冷却 Key,不应标记模型',
+    );
+    expect(pool2.keys.first.rateLimited, 1);
+    expect(pool2.keys[4].ok, 1, reason: 'model-b 走未冷却的第 5 个 Key 成功');
+    expect(virtualModels['CommandFree'], 'meta/model-b:free');
   });
 
   test('chat/completions 流式:单 Key 流内 429 → 无 Key 可换,保持错误透出', () async {
@@ -1341,4 +1714,340 @@ void main() {
     expect(r.statusCode, 404);
     await r.drain<void>();
   });
+
+  // ── 流式建连前保活 / 中止(回归 Trae「自定义模型请求失败 4054」) ──
+  //
+  // 旧行为:流式请求也要等上游首个响应头才回 SSE,上游连续超时的重试阶段
+  // (最多 maxAttempts × connectTimeout)客户端一个字节都收不到,Trae 按
+  // 读空闲超时掐断并报 4054;重试阶段还无法感知客户端已断开,白烧重试。
+  // 现行为:SSE 立即建立并持续保活;客户端断开 / 建连总时限到点即中止重试;
+  // 上游最终失败在流内报错(有 AskUserQuestion 工具时降级假审批)。
+
+  group('流式建连前保活与中止', () {
+    late HttpClient c2;
+    late KeyPool pool2;
+
+    setUp(() {
+      c2 = HttpClient();
+      pool2 = KeyPool();
+    });
+    tearDown(() => c2.close(force: true));
+
+    Future<bool> waitUntil(
+      bool Function() condition, {
+      required Duration timeout,
+    }) async {
+      final deadline = DateTime.now().add(timeout);
+      while (DateTime.now().isBefore(deadline)) {
+        if (condition()) return true;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      return condition();
+    }
+
+    Future<ProxyServer> startTuned(
+      TunableFake fake, {
+      int maxAttempts = 4,
+      Duration connectTimeout = const Duration(seconds: 15),
+      Duration? preResponseTimeout,
+    }) async {
+      final upstream = CcUpstream(
+        pool: pool2,
+        device: DeviceProfile(),
+        maxAttempts: maxAttempts,
+        retryInterval: const Duration(milliseconds: 10),
+        connectTimeout: connectTimeout,
+        upstreamOrigin: 'http://127.0.0.1:${fake.server.port}',
+      );
+      upstream.configureClient();
+      final server = ProxyServer(
+        host: '127.0.0.1',
+        port: 0,
+        apiKey: 'sk-cc-test',
+        pool: pool2,
+        upstream: upstream,
+        log: LogStore(),
+        device: DeviceProfile(),
+        preResponseTimeout: preResponseTimeout,
+        modelsProvider: () async => const [],
+      );
+      await server.start();
+      return server;
+    }
+
+    Map<String, dynamic> streamBody({List<Map<String, Object>>? tools}) => {
+      'model': 'm',
+      'stream': true,
+      'tools': ?tools,
+      'messages': [
+        {'role': 'user', 'content': 'hi'},
+      ],
+    };
+
+    const askTools = [
+      {
+        'type': 'function',
+        'function': {
+          'name': 'AskUserQuestion',
+          'parameters': {'type': 'object', 'properties': {}},
+        },
+      },
+    ];
+
+    test('上游慢响应:响应头与保活先行,不等上游 200', () async {
+      final fake = SlowStartFakeCc(const Duration(seconds: 3));
+      await fake.start();
+      addTearDown(fake.stop);
+      pool2.add(KeyInfo('user_slow_key'));
+      final server = await startTuned(fake);
+      addTearDown(server.stop);
+
+      final sw = Stopwatch()..start();
+      final res = await postJson(
+        c2,
+        Uri.parse('http://127.0.0.1:${server.boundPort}/v1/chat/completions'),
+        body: streamBody(),
+      );
+      // SSE 响应头必须立即到达(上游还要 3s 才回 200)。
+      expect(res.statusCode, 200);
+      expect(res.headers.contentType?.mimeType, 'text/event-stream');
+      expect(
+        sw.elapsed,
+        lessThan(const Duration(seconds: 2)),
+        reason: 'SSE 响应头不应等待上游',
+      );
+      // 首个数据块(空 delta + 保活)同样立即到达,不等上游事件;
+      // HttpClientResponse 是单订阅流,用 await for 一次读完。
+      final body = <int>[];
+      var firstChunkMs = -1;
+      await for (final chunk in res) {
+        if (firstChunkMs < 0) firstChunkMs = sw.elapsed.inMilliseconds;
+        body.addAll(chunk);
+      }
+      expect(
+        firstChunkMs,
+        lessThan(2000),
+        reason: '首个数据块不应等待上游',
+      );
+      expect(sw.elapsed.inMilliseconds, greaterThan(3000),
+          reason: '上游仍需 3s 才返回');
+      final text = utf8.decode(body);
+      expect(text, contains('data:'));
+      expect(text, contains('Hello'));
+      expect(text, contains('data: [DONE]'));
+      expect(fake.generateCount, 1);
+    });
+
+    test('上游全部失败:HTTP 200 + 流内报错,不再回 HTTP 状态码', () async {
+      final fake = FakeCc(status: 500);
+      await fake.start();
+      addTearDown(fake.stop);
+      pool2.add(KeyInfo('user_fail_key'));
+      final server = await startTuned(fake);
+      addTearDown(server.stop);
+
+      final res = await postJson(
+        c2,
+        Uri.parse('http://127.0.0.1:${server.boundPort}/v1/chat/completions'),
+        body: streamBody(),
+      );
+      expect(res.statusCode, 200, reason: 'SSE 已建立,错误在流内下发');
+      final text = await res.transform(const Utf8Decoder()).join();
+      expect(text, contains('"error"'));
+      expect(text, contains('upstream_error'));
+      expect(fake.generateCount, 4, reason: 'maxAttempts=4 重试耗尽');
+    });
+
+    test('上游全部失败且带提问工具:降级假审批收尾', () async {
+      final fake = FakeCc(status: 500);
+      await fake.start();
+      addTearDown(fake.stop);
+      pool2.add(KeyInfo('user_ask_key'));
+      final server = await startTuned(fake);
+      addTearDown(server.stop);
+
+      final res = await postJson(
+        c2,
+        Uri.parse('http://127.0.0.1:${server.boundPort}/v1/chat/completions'),
+        body: streamBody(tools: askTools),
+      );
+      expect(res.statusCode, 200);
+      final text = await res.transform(const Utf8Decoder()).join();
+      expect(text, contains('AskUserQuestion'));
+      expect(text, contains('任务是否已完成'));
+      expect(text, contains('"finish_reason":"tool_calls"'));
+      expect(text, contains('data: [DONE]'));
+      expect(fake.generateCount, 4);
+    });
+
+    test('建连总时限到点:停止重试,流内报超时', () async {
+      final fake = HangingGenerateFakeCc();
+      await fake.start();
+      addTearDown(fake.stop);
+      pool2.add(KeyInfo('user_deadline_key'));
+      final server = await startTuned(
+        fake,
+        maxAttempts: 50,
+        connectTimeout: const Duration(milliseconds: 400),
+        preResponseTimeout: const Duration(milliseconds: 150),
+      );
+      addTearDown(server.stop);
+
+      final res = await postJson(
+        c2,
+        Uri.parse('http://127.0.0.1:${server.boundPort}/v1/chat/completions'),
+        body: streamBody(),
+      );
+      expect(res.statusCode, 200);
+      final text = await res.transform(const Utf8Decoder()).join();
+      expect(text, contains('建连总时限'));
+      expect(text, contains('server_error'));
+      expect(
+        fake.generateCount,
+        1,
+        reason: '总时限到点后应停止重试,不烧满 50 次',
+      );
+    });
+
+    test('重试阶段客户端断开:停止重试并释放并发', () async {
+      final fake = HangingGenerateFakeCc();
+      await fake.start();
+      addTearDown(fake.stop);
+      pool2.add(KeyInfo('user_gone_key'));
+      final server = await startTuned(
+        fake,
+        maxAttempts: 50,
+        connectTimeout: const Duration(milliseconds: 300),
+      );
+      addTearDown(server.stop);
+
+      // 裸 socket 发请求且完全不读响应:destroy 时接收缓冲留着未读的 SSE
+      // 数据,内核回 RST,保活写入立刻失败,代理才能感知断开(与自动审计
+      // 断开用例同一模式;HttpClient 读完再 destroy 只发 FIN,感知不到)。
+      final socket = await Socket.connect('127.0.0.1', server.boundPort);
+      final payload = utf8.encode(jsonEncode(streamBody()));
+      socket.write(
+        'POST /v1/chat/completions HTTP/1.1\r\n'
+        'Host: 127.0.0.1:${server.boundPort}\r\n'
+        'Authorization: Bearer sk-cc-test\r\n'
+        'Content-Type: application/json\r\n'
+        'Content-Length: ${payload.length}\r\n'
+        '\r\n',
+      );
+      socket.add(payload);
+      await socket.flush();
+
+      // 等上游重试进行中(至少第 2 次尝试已发出),再模拟 IDE 断开。
+      expect(
+        await waitUntil(() => fake.generateCount >= 2,
+            timeout: const Duration(seconds: 5)),
+        isTrue,
+        reason: '重试阶段应已发起多次上游尝试',
+      );
+      socket.destroy();
+
+      // 保活写失败后:必须停止重试并释放并发。
+      expect(
+        await waitUntil(
+          () => (server.stats()['concurrency'] as Map)['active'] == 0,
+          timeout: const Duration(seconds: 20),
+        ),
+        isTrue,
+        reason: '客户端已断开,代理应停止重试并释放并发',
+      );
+      final countAtEnd = fake.generateCount;
+      expect(countAtEnd, lessThan(50), reason: '不应烧满全部 50 次尝试');
+      await Future<void>.delayed(const Duration(seconds: 2));
+      expect(
+        fake.generateCount,
+        countAtEnd,
+        reason: '断开后不应继续向上游发起尝试',
+      );
+    });
+  });
+}
+
+/// 可调参 startTuned 所需的最小假上游接口。
+abstract class TunableFake {
+  HttpServer get server;
+}
+
+/// 上游 /v1/generate 先挂 [delay] 再回正常 NDJSON:验证代理在
+/// 「等上游响应头」阶段仍向客户端发保活。
+class SlowStartFakeCc implements TunableFake {
+  SlowStartFakeCc(this.delay);
+
+  final Duration delay;
+
+  @override
+  late final HttpServer server;
+  int generateCount = 0;
+
+  Future<void> start() async {
+    server = await HttpServer.bind('127.0.0.1', 0);
+    server.listen(_handle);
+  }
+
+  Future<void> stop() async => server.close(force: true);
+
+  Future<void> _handle(HttpRequest req) async {
+    await req.drain<void>();
+    final res = req.response;
+    if (req.uri.path != '/v1/generate') {
+      res.statusCode = 200;
+      res.headers.contentType = ContentType.json;
+      res.write('{}');
+      await res.close();
+      return;
+    }
+    generateCount++;
+    await Future<void>.delayed(delay);
+    res.statusCode = 200;
+    res.headers.contentType = ContentType(
+      'application',
+      'x-ndjson',
+      charset: 'utf-8',
+    );
+    res.write(FakeCc.defaultNdjson.join('\n'));
+    await res.close();
+  }
+}
+
+/// 上游 /v1/generate 永不返回响应(挂住):验证客户端断开 / 建连总时限
+/// 触发的重试中止。测试收尾时放行并强制关闭。
+class HangingGenerateFakeCc implements TunableFake {
+  @override
+  late final HttpServer server;
+  int generateCount = 0;
+  final _release = Completer<void>();
+
+  Future<void> start() async {
+    server = await HttpServer.bind('127.0.0.1', 0);
+    server.listen(_handle);
+  }
+
+  Future<void> stop() async {
+    if (!_release.isCompleted) _release.complete();
+    await server.close(force: true);
+  }
+
+  Future<void> _handle(HttpRequest req) async {
+    await req.drain<void>();
+    final res = req.response;
+    if (req.uri.path != '/v1/generate') {
+      res.statusCode = 200;
+      res.headers.contentType = ContentType.json;
+      res.write('{}');
+      await res.close();
+      return;
+    }
+    generateCount++;
+    await Future.any([
+      res.done.then((_) {}, onError: (_) {}),
+      _release.future,
+    ]);
+    try {
+      await res.close();
+    } catch (_) {}
+  }
 }

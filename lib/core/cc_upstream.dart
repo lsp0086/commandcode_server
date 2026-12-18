@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'cc_envelope.dart';
+import 'cc_errors.dart';
 import 'cc_fingerprint.dart';
 import 'cc_free_catalog.dart';
 import 'cc_models.dart';
@@ -17,7 +18,8 @@ class UpstreamResult {
       response = res,
       headers = res.headers,
       stream = res,
-      bodyBytes = null;
+      bodyBytes = null,
+      aborted = false;
 
   UpstreamResult.error(
     this.attempts,
@@ -27,6 +29,7 @@ class UpstreamResult {
     this.headers,
     this.response,
     this.stream,
+    this.aborted = false,
   });
 
   final int attempts;
@@ -36,6 +39,9 @@ class UpstreamResult {
   final List<int>? bodyBytes;
   final HttpHeaders? headers;
   final KeyInfoLike key;
+
+  /// 重试被调用方主动中止(客户端已断开 / 建连总时限兜底),而非上游真失败。
+  final bool aborted;
 
   bool get ok => status >= 200 && status < 300;
 }
@@ -118,6 +124,12 @@ class CcUpstream {
     required String sessionId,
     Map<String, String> incomingHeaders = const {},
     int? attemptLimit,
+    /// 探测请求(free 模型 limits 恢复检测)传 false:429 是预期信号,
+    /// 不烧 Key 冷却。
+    bool markRateLimitedOn429 = true,
+    /// 返回 true 时立即停止重试(客户端已断开 / 建连总时限兜底),
+    /// 在每次尝试开始前检查,返回 [UpstreamResult.aborted] 的结果。
+    bool Function()? shouldAbort,
   }) async {
     final limit = (attemptLimit ?? maxAttempts).clamp(1, maxAttempts);
     var lastStatus = 503;
@@ -139,6 +151,17 @@ class CcUpstream {
     final body = _reorderEnvelope(ccBody, sessionId);
 
     for (var attempt = 1; attempt <= limit; attempt++) {
+      // 客户端已断开 / 建连总时限到点:不再烧剩余尝试,尽快交还调用方收尾。
+      if (shouldAbort?.call() ?? false) {
+        dropHeld();
+        return UpstreamResult.error(
+          attempts,
+          lastStatus,
+          lastErrorBody,
+          KeyInfoLike('(aborted)'),
+          aborted: true,
+        );
+      }
       attempts = attempt;
       final key = holding ? heldKey! : pool.acquire(maxInFlightPerKey: maxInFlightPerKey);
       if (key == null) {
@@ -188,8 +211,18 @@ class CcUpstream {
         lastStatus = res.statusCode;
         if (res.statusCode == 429) {
           // 限流 Key 必须轮换(429 无视 switchKeyOnRetry 设置);
-          // 但池中只有 1 个 Key 时换无可换 —— 直接失败,把上游 429 透给下游
-          pool.markRateLimited(key, retryAfter: _retryAfter(res));
+          // 但池中只有 1 个 Key 时换无可换 —— 直接失败,把上游 429 透给下游。
+          // CC 限流是长周期窗口:按错误消息判定冷却(普通 5h / weekly 7d /
+          // month 30d),Retry-After 头部只在更长时生效。
+          if (markRateLimitedOn429) {
+            pool.markRateLimited(
+              key,
+              retryAfter: ccRateLimitCooldown(
+                message: errorMessageFromBytes(lastErrorBody),
+                retryAfter: _retryAfter(res),
+              ),
+            );
+          }
           lastError = '429 限流';
           if (pool.isSingleKey) {
             onAttempt?.call(attempt, limit, '429 限流,Key 池仅 1 个 Key,直接失败 (${key.masked})');
@@ -302,13 +335,15 @@ class CcUpstream {
     return builder.takeBytes();
   }
 
-  static Duration _retryAfter(HttpClientResponse res) {
+  static Duration? _retryAfter(HttpClientResponse res) {
     final v = res.headers.value('retry-after');
-    if (v == null) return const Duration(seconds: 60);
+    if (v == null) return null;
     final s = int.tryParse(v.trim());
-    if (s == null) return const Duration(seconds: 60);
-    return Duration(seconds: s.clamp(5, 120));
+    if (s == null || s <= 0) return null;
+    return Duration(seconds: s);
   }
+
+
 
   // ── 每 Key 初始化(fingerprint + lifecycle,首次 + 每 8h+2h 抖动) ──
 

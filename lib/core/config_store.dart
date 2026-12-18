@@ -19,6 +19,7 @@ class AppConfig {
     this.maxInFlightPerKey = 1,
     this.streamIdleSeconds = 30,
     this.nonStreamIdleSeconds = 90,
+    this.preResponseTimeoutSeconds = 900,
     this.autoRefreshModels = true,
     this.refreshIntervalSeconds = 60,
     Map<String, String>? virtualModelsInit,
@@ -74,6 +75,12 @@ class AppConfig {
   /// 非流式:上游读空闲超时(超过即回 429)。都只计「等下一个 chunk」。
   int streamIdleSeconds;
   int nonStreamIdleSeconds;
+
+  /// 流式请求「建连前」阶段(等上游首个响应头)的总时限兜底(秒):
+  /// 超过即中止换 Key/换模型重试并按流内错误收尾;0 = 不限。
+  /// 该阶段 SSE 已建立并持续发保活,此值主要防 retryInterval 等
+  /// 病态配置把请求挂上几个小时。
+  int preResponseTimeoutSeconds;
 
   bool autoRefreshModels;
   int refreshIntervalSeconds;
@@ -180,6 +187,10 @@ class AppConfig {
             (json['streamIdleSeconds'] as int? ?? config.streamIdleSeconds).clamp(5, 3600);
         config.nonStreamIdleSeconds =
             (json['nonStreamIdleSeconds'] as int? ?? config.nonStreamIdleSeconds).clamp(5, 3600);
+        config.preResponseTimeoutSeconds =
+            (json['preResponseTimeoutSeconds'] as int? ??
+                    config.preResponseTimeoutSeconds)
+                .clamp(0, 7200);
         config.autoRefreshModels =
             json['autoRefreshModels'] as bool? ?? config.autoRefreshModels;
         config.refreshIntervalSeconds =
@@ -269,6 +280,7 @@ class AppConfig {
         'maxInFlightPerKey': maxInFlightPerKey,
         'streamIdleSeconds': streamIdleSeconds,
         'nonStreamIdleSeconds': nonStreamIdleSeconds,
+        'preResponseTimeoutSeconds': preResponseTimeoutSeconds,
         'autoRefreshModels': autoRefreshModels,
         'refreshIntervalSeconds': refreshIntervalSeconds,
         'virtualModels': virtualModels,

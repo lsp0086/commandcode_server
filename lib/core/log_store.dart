@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'app_paths.dart';
@@ -23,11 +24,14 @@ class LogEntry {
   };
 }
 
-/// 内存日志 + 追加写文件(best effort),上限 1000 条。
+/// 内存日志 + 追加写文件(best effort),上限 1000 条 / 10 MB。
 class LogStore {
-  LogStore({this.maxEntries = 1000});
+  LogStore({this.maxEntries = 1000, this.maxFileBytes = defaultMaxFileBytes});
+
+  static const int defaultMaxFileBytes = 10 * 1024 * 1024;
 
   final int maxEntries;
+  final int maxFileBytes;
   final List<LogEntry> entries = [];
   final _controller = StreamController<LogEntry>.broadcast();
   bool _fileReady = false;
@@ -57,15 +61,27 @@ class LogStore {
 
   void clear() => entries.clear();
 
-  // 文件写必须串行:并发 writeAsString(append) 会互相覆盖/截断——
-  // 主流程与审计/保活并发写日志时曾吞掉整条 WARN 行、留下半行残片。
+  Future<void> startNewSession() async {
+    entries.clear();
+    _fileQueue = _fileQueue.then((_) async {
+      if (_fileBroken) return;
+      try {
+        await AppPaths.ensureDataDirs();
+        _fileReady = true;
+        await File(AppPaths.logFile).writeAsBytes(const <int>[]);
+      } catch (err) {
+        _reportFileError(err);
+      }
+    });
+    await _fileQueue;
+  }
+
+  // 文件写必须串行:并发写入会互相覆盖/截断,也确保清理不会丢失后续日志。
   Future<void> _fileQueue = Future<void>.value();
 
   void _appendFile(LogEntry e) {
     if (_fileBroken) return;
-    _fileQueue = _fileQueue
-        .then((_) => _writeLogEntry(e))
-        .catchError((_) {});
+    _fileQueue = _fileQueue.then((_) => _writeLogEntry(e)).catchError((_) {});
   }
 
   Future<void> _writeLogEntry(LogEntry e) async {
@@ -76,16 +92,25 @@ class LogStore {
     }
     try {
       final file = File(AppPaths.logFile);
-      await file.writeAsString(
-        '${e.time.toIso8601String()} [${e.levelText}] ${e.message}\n',
-        mode: FileMode.append,
-      );
+      final prefix = '${e.time.toIso8601String()} [${e.levelText}] ';
+      var bytes = utf8.encode('$prefix${e.message}\n');
+      if (bytes.length > maxFileBytes) {
+        bytes = utf8.encode('$prefix[日志内容过长，已省略]\n');
+      }
+      final currentBytes = await file.exists() ? await file.length() : 0;
+      if (currentBytes + bytes.length > maxFileBytes) {
+        await file.writeAsBytes(const <int>[]);
+      }
+      await file.writeAsBytes(bytes, mode: FileMode.append);
     } catch (err) {
-      // 文件不可写:只提示一次,后续降级为内存 + 控制台,不再静默
-      _fileBroken = true;
-      // ignore: avoid_print
-      print('日志文件写入失败(${AppPaths.logFile}): $err — 已降级为仅控制台输出');
+      _reportFileError(err);
     }
+  }
+
+  void _reportFileError(Object err) {
+    _fileBroken = true;
+    // ignore: avoid_print
+    print('日志文件写入失败(${AppPaths.logFile}): $err — 已降级为仅控制台输出');
   }
 
   Future<void> dispose() async {

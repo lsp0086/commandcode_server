@@ -128,6 +128,7 @@ class ProxyServer {
     this.streamIdleTimeout = const Duration(seconds: 30),
     this.streamHardIdleTimeout,
     this.nonStreamIdleTimeout = const Duration(seconds: 90),
+    this.preResponseTimeout,
     this.emptySystemPlaceholder = true,
     this.autoContinueStream = false,
     this.cliMode = CcDefaults.cliMode,
@@ -207,6 +208,12 @@ class ProxyServer {
 
   Duration nonStreamIdleTimeout;
 
+  /// 流式请求「建连前」阶段(收到请求到拿到上游首个响应头)的总时限兜底:
+  /// 超过即中止换 Key/换模型重试,按流内错误/假审批收尾。该阶段 SSE 已建立
+  /// 且持续发保活(客户端不会被静默掐断),这里只防 retryInterval 等病态配置
+  /// 把请求挂上几个小时。null 或 ≤0 表示不限(仅受 maxAttempts 约束)。
+  Duration? preResponseTimeout;
+
   bool emptySystemPlaceholder;
   bool autoContinueStream;
   String cliMode;
@@ -237,8 +244,16 @@ class ProxyServer {
   Timer? _modelRecordResetTimer;
   DateTime? _modelRecordResetAt;
 
+  /// free 模型 limits 标记:模型 → 标记有效期(次日 00:00 刷新)。
+  /// free 模型的 429 消息含 limit(s) 字样即视为配额用尽:标记后候选切换
+  /// 跳过它、别名当前指向它时新请求直接避开;每日 00:00 探测一次,
+  /// 仍 limits 则改为每 15 分钟探测一次,直到恢复后移除标记。
+  final Map<String, DateTime> limitedFreeModels = {};
+  Timer? _freeProbeTimer;
+
   Future<void> start() async {
     if (_server != null) return;
+    await log.startNewSession();
     _server = await HttpServer.bind(host, port, shared: false);
     // 联网搜索会让 IDE 的请求间隔变长:默认 120s 的空闲连接回收太激进,
     // 下一次请求可能正好撞上服务端刚关闭的 keep-alive 连接而表现为断流。
@@ -258,6 +273,8 @@ class ProxyServer {
     uptime.stop();
     _modelRecordResetTimer?.cancel();
     _modelRecordResetTimer = null;
+    _freeProbeTimer?.cancel();
+    _freeProbeTimer = null;
     await s.close(force: true);
     log.info('代理服务已停止');
   }
@@ -294,8 +311,131 @@ class ProxyServer {
     final now = DateTime.now();
     _modelRecordResetTimer = Timer(nextMidnight(now).difference(now), () {
       resetModelRecords();
+      // 每日 00:00 探测 limits 标记的 free 模型;仍受限则转每 15 分钟探测
+      unawaited(probeLimitedFreeModels());
       _scheduleModelRecordReset();
     });
+  }
+
+  // ── free 模型 limits 标记 ─────────────────────────
+
+  bool _isFreeModelLimited(String model) {
+    final t = limitedFreeModels[model];
+    return t != null && t.isAfter(DateTime.now());
+  }
+
+  /// 标记 free 模型为 limits 受限(配额用尽):刷新时间定为次日 00:00。
+  /// 仅对 free 模型生效;重复命中只刷新有效期,不重复记日志。
+  void _markFreeModelLimited(String model, String reason) {
+    if (model.isEmpty || !CcFreeCatalog.isFree(model)) return;
+    final was = limitedFreeModels.containsKey(model);
+    limitedFreeModels[model] = nextMidnight(DateTime.now());
+    if (!was) {
+      log.warn('free 模型 limits 受限($reason),已标记:$model,'
+          '次日 00:00 探测刷新(仍受限则每 15 分钟探测一次)');
+    }
+  }
+
+  /// HTTP 429 结果 → free 模型 limits 标记(消息含 limit(s) 才标记)。
+  /// limits 是按 Key 的配额:forwardGenerate 内部已换 Key 重试(撞 429 的
+  /// Key 都已被冷却标记),池里还有未冷却 Key 时暂不标记模型 —— 避开模型
+  /// 前应先换 Key 尝试;只有 Key 池用尽才标记(次日 00:00 刷新)。
+  void _markLimitedFreeFromResult(dynamic params, UpstreamResult r) {
+    if (r.status != 429 || params is! Map) return;
+    if (!isLimitsMessage(errorMessageFromBytes(r.bodyBytes))) return;
+    if (pool.keys.any((k) => !k.isBlocked)) return;
+    _markFreeModelLimited(
+      (params['model'] ?? '').toString(),
+      '上游 429 limits,Key 池已用尽',
+    );
+  }
+
+  /// 手动清除全部 free 模型 limits 标记(界面「重置 429 记录」入口)。
+  void clearFreeModelLimits() {
+    if (limitedFreeModels.isEmpty) return;
+    final n = limitedFreeModels.length;
+    limitedFreeModels.clear();
+    _freeProbeTimer?.cancel();
+    _freeProbeTimer = null;
+    log.info('已手动清除 $n 个 free 模型的 limits 标记');
+  }
+
+  /// 探测全部 limits 标记的 free 模型:恢复的移除标记;仍有未恢复的
+  /// 转每 15 分钟探测一次,直到全部恢复。
+  Future<void> probeLimitedFreeModels() async {
+    if (limitedFreeModels.isEmpty) return;
+    var pending = 0;
+    for (final model in limitedFreeModels.keys.toList()) {
+      final r = await probeFreeModel(model);
+      if (r == true) {
+        limitedFreeModels.remove(model);
+        log.info('free 模型探测已恢复,移除标记:$model');
+      } else {
+        pending++;
+        // 标记有效期续到次日刷新点:探测间隔期间候选选择/主动避开仍生效
+        limitedFreeModels[model] = nextMidnight(DateTime.now());
+        log.warn(r == false
+            ? 'free 模型探测仍 limits 受限,15 分钟后再试:$model'
+            : 'free 模型探测无法判定(网络/其他错误),保留标记:$model');
+      }
+    }
+    _freeProbeTimer?.cancel();
+    _freeProbeTimer = null;
+    if (pending > 0) {
+      _freeProbeTimer = Timer(
+        const Duration(minutes: 15),
+        () => unawaited(probeLimitedFreeModels()),
+      );
+    }
+  }
+
+  /// 探测单个 free 模型是否恢复:发最小请求,429 不烧 Key 冷却。
+  /// 返回 true=已恢复,false=仍 limits 受限,null=无法判定(网络/其他错误)。
+  Future<bool?> probeFreeModel(String model) async {
+    try {
+      final ccBody = buildCcRequest({
+        'model': model,
+        'messages': [
+          {'role': 'user', 'content': 'hi'},
+        ],
+        'max_tokens': 1,
+      }, device: device, cliMode: cliMode);
+      final result = await upstream.forwardGenerate(
+        ccBody: ccBody,
+        sessionId: newUuid(),
+        attemptLimit: 1,
+        markRateLimitedOn429: false,
+      );
+      if (result.status == 429) {
+        return isLimitsMessage(errorMessageFromBytes(result.bodyBytes))
+            ? false
+            : null;
+      }
+      if (!result.ok || result.response == null) return null;
+      // free 模型的 limits 也可能在 200 之后以流内 error 事件出现:读完确认
+      final lines = result.response!.transform(
+        utf8.decoder,
+      ).transform(const LineSplitter());
+      await for (final line in lines.timeout(const Duration(seconds: 60))) {
+        if (line.trim().isEmpty) continue;
+        dynamic ev;
+        try {
+          ev = jsonDecode(line);
+        } catch (_) {
+          continue;
+        }
+        if (ev is! Map) continue;
+        if (ev['type'] == 'error') {
+          return isLimitsMessage(errorMessageOf(ev)) ? false : null;
+        }
+        if (ev['type'] == 'finish') return true;
+      }
+      return true; // 流正常结束且未遇到错误
+    } on TimeoutException {
+      return null;
+    } catch (_) {
+      return null;
+    }
   }
 
   String get address => 'http://$host:$boundPort/v1';
@@ -374,8 +514,10 @@ class ProxyServer {
         if (!admitted) {
           _overloadRejected++;
           failedRequests++;
-          log.warn('并发已满(在途 ${_gate.active}/$maxConcurrentRequests,'
-              '排队 ${_gate.waiting}),拒绝: ${req.method} $path');
+          log.warn(
+            '并发已满(在途 ${_gate.active}/$maxConcurrentRequests,'
+            '排队 ${_gate.waiting}),拒绝: ${req.method} $path',
+          );
           await _json(res, 429, {
             'error': {
               'message': 'server busy: too many concurrent upstream requests',
@@ -436,14 +578,24 @@ class ProxyServer {
         if (total > maxBodyBytes) {
           // 排空剩余 body,保持 keep-alive 可复用
           await req.drain<void>();
-          await sendErr(413, 'invalid_request_error', 'Request body too large', null);
+          await sendErr(
+            413,
+            'invalid_request_error',
+            'Request body too large',
+            null,
+          );
           return null;
         }
         builder.add(chunk);
       }
       return builder.takeBytes();
     } catch (_) {
-      await sendErr(400, 'invalid_request_error', 'Failed to read request body', null);
+      await sendErr(
+        400,
+        'invalid_request_error',
+        'Failed to read request body',
+        null,
+      );
       return null;
     }
   }
@@ -482,7 +634,8 @@ class ProxyServer {
   String _sessionDerivationKey() => apiKey;
 
   ({List<int> bytes, String? alias}) _applyVirtualModel(List<int> body) {
-    if (body.isEmpty || virtualModels.isEmpty) return (bytes: body, alias: null);
+    if (body.isEmpty || virtualModels.isEmpty)
+      return (bytes: body, alias: null);
     try {
       final text = utf8.decode(body);
       if (!text.contains('"model"')) return (bytes: body, alias: null);
@@ -523,18 +676,39 @@ class ProxyServer {
     required Map<String, dynamic> ccBody,
     required String sessionId,
     Map<String, String> incomingHeaders = const {},
+    /// 透传给 forwardGenerate:客户端已断开 / 建连总时限到点时停止重试。
+    bool Function()? shouldAbort,
   }) async {
+    final params = ccBody['params'];
+    // 别名当前指向已被标记 limits 的 free 模型:直接避开(切到未标记候选),
+    // 不再发一次必然 429 的往返。
+    if (alias != null && params is Map) {
+      final current = (params['model'] ?? '').toString();
+      if (_isFreeModelLimited(current)) {
+        final candidate = _nextFallbackCandidate(alias, {current});
+        if (candidate != null) {
+          params['model'] = candidate;
+          virtualModels[alias] = candidate;
+          modelSwitches++;
+          log.warn('$alias 当前模型 $current 已被标记 limits 受限,主动切换到 $candidate');
+          onModelSwitched?.call(alias, current, candidate);
+        }
+      }
+    }
     var result = await upstream.forwardGenerate(
       ccBody: ccBody,
       sessionId: sessionId,
       incomingHeaders: incomingHeaders,
+      shouldAbort: shouldAbort,
     );
+    // free 模型 429 且消息含 limits 字样 → 标记配额受限(次日 00:00 刷新),
+    // 与是否可切换候选无关
+    _markLimitedFreeFromResult(params, result);
     // 只对登记了 ≥2 个候选的别名生效;429 之外(含成功)保持原样
     if (alias == null || result.status != 429) {
       return result;
     }
     final options = switchOptionsByAlias[alias] ?? const <String>[];
-    final params = ccBody['params'];
     if (options.length < 2 || params is! Map) {
       // 没有可切换的候选,按原失败返回
       return result;
@@ -550,6 +724,7 @@ class ProxyServer {
         ? options.length
         : upstream.maxAttempts;
     while (result.status == 429 && switches < maxSwitches) {
+      if (shouldAbort?.call() ?? false) break;
       final candidate = _nextFallbackCandidate(alias, tried);
       if (candidate == null) break;
       final from = (params['model'] ?? '').toString();
@@ -564,16 +739,20 @@ class ProxyServer {
         ccBody: ccBody,
         sessionId: sessionId,
         incomingHeaders: incomingHeaders,
+        shouldAbort: shouldAbort,
       );
+      _markLimitedFreeFromResult(params, result);
     }
     if (result.status == 429) {
-      log.error('$alias 候选模型均返回 429(已尝试 ${tried.join(' / ')}),'
-          '达到重试上限,向下游返回失败');
+      log.error(
+        '$alias 候选模型均返回 429(已尝试 ${tried.join(' / ')}),'
+        '达到重试上限,向下游返回失败',
+      );
     }
     return result;
   }
 
-  /// 从候选列表挑一个尚未尝试的模型,并推进停靠下标。
+  /// 从候选列表挑一个尚未尝试、且未被标记 limits 的模型,并推进停靠下标。
   String? _nextFallbackCandidate(String alias, Set<String> tried) {
     final options = switchOptionsByAlias[alias];
     if (options == null || options.isEmpty) return null;
@@ -583,6 +762,7 @@ class ProxyServer {
       final idx = (start + step) % options.length;
       final candidate = options[idx];
       if (candidate.isEmpty || tried.contains(candidate)) continue;
+      if (_isFreeModelLimited(candidate)) continue; // limits 标记中的跳过
       switchActiveByAlias[alias] = idx;
       return candidate;
     }
@@ -701,7 +881,11 @@ class ProxyServer {
 
   Future<void> _beginSse(HttpResponse res) async {
     res.statusCode = 200;
-    res.headers.contentType = ContentType('text', 'event-stream', charset: 'utf-8');
+    res.headers.contentType = ContentType(
+      'text',
+      'event-stream',
+      charset: 'utf-8',
+    );
     res.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
     res.headers.set('X-Accel-Buffering', 'no');
     res.bufferOutput = false; // 关闭输出缓冲,SSE 事件逐条到达
@@ -768,7 +952,10 @@ class ProxyServer {
   /// 用户在假审批里选「已完成」后的下一轮:历史里出现过我们的假审批提问
   /// (任务状态 / 是否已完成),且最后一条 tool 消息内容含「已完成」。
   /// 「未完成,请继续」里也含「完成」二字,必须排除,避免把继续当成结束。
-  static bool _isTaskDoneReply(Map<String, dynamic> openaiReq, String? askTool) {
+  static bool _isTaskDoneReply(
+    Map<String, dynamic> openaiReq,
+    String? askTool,
+  ) {
     if (askTool == null || askTool.isEmpty) return false;
     final messages = openaiReq['messages'];
     if (messages is! List || messages.isEmpty) return false;
@@ -820,7 +1007,8 @@ class ProxyServer {
       }
       msgs.add({
         'role': 'user',
-        'content': '请对当前任务做第 $round/3 轮综合审计:对照最初的需求、'
+        'content':
+            '请对当前任务做第 $round/3 轮综合审计:对照最初的需求、'
             '已经完成的全部操作与工具结果,判断任务是否真的全部完成。\n'
             '只输出一行结论,格式必须是「结论:已完成」或「结论:未完成」;'
             '未完成时在结论后另起一行写明还缺哪些工作。不要调用任何工具。',
@@ -903,15 +1091,19 @@ class ProxyServer {
       if (streamErrBody != null &&
           !backfill &&
           isMissingReasoningContentError(streamErrBody)) {
-        log.warn('自动续流审计第 $round/3 轮被上游要求回传 reasoning_content,'
-            '补齐后重发');
+        log.warn(
+          '自动续流审计第 $round/3 轮被上游要求回传 reasoning_content,'
+          '补齐后重发',
+        );
         backfill = true;
         continue;
       }
 
       final verdict = buf.toString();
-      log.info('自动续流审计第 $round/3 轮结论: '
-          '"${verdict.length > 160 ? '${verdict.substring(0, 160)}…' : verdict}"');
+      log.info(
+        '自动续流审计第 $round/3 轮结论: '
+        '"${verdict.length > 160 ? '${verdict.substring(0, 160)}…' : verdict}"',
+      );
       // 先判「未完成」:像「未完成,请继续」这类回答里也含「完成」二字。
       if (verdict.contains('未完成')) return false;
       if (verdict.contains('已完成')) return true;
@@ -934,22 +1126,26 @@ class ProxyServer {
     final writer = SerializedSseWriter(res);
     try {
       await _beginSse(res);
-      await writer.write(OpenAiSseTranslator.makeChunk(
-        completionId,
-        created,
-        model,
-        {'role': 'assistant', 'content': '任务已完成。'},
-        null,
-        null,
-      ));
-      await writer.write(OpenAiSseTranslator.makeChunk(
-        completionId,
-        created,
-        model,
-        {},
-        'stop',
-        null,
-      ));
+      await writer.write(
+        OpenAiSseTranslator.makeChunk(
+          completionId,
+          created,
+          model,
+          {'role': 'assistant', 'content': '任务已完成。'},
+          null,
+          null,
+        ),
+      );
+      await writer.write(
+        OpenAiSseTranslator.makeChunk(
+          completionId,
+          created,
+          model,
+          {},
+          'stop',
+          null,
+        ),
+      );
       await writer.write('data: [DONE]\n\n');
     } finally {
       await _closeQuietly(res);
@@ -985,11 +1181,14 @@ class ProxyServer {
   }
 
   Future<void> _handleChat(HttpRequest req, HttpResponse res) async {
-    final bytes = await _readBodyChecked(req, sendErr: (s, t, m, r) async {
-      await _json(res, s, {
-        'error': {'message': m, 'type': t},
-      });
-    });
+    final bytes = await _readBodyChecked(
+      req,
+      sendErr: (s, t, m, r) async {
+        await _json(res, s, {
+          'error': {'message': m, 'type': t},
+        });
+      },
+    );
     if (bytes == null) return;
     final rewrite = _applyVirtualModel(bytes);
     final headers = <String, String>{};
@@ -998,11 +1197,15 @@ class ProxyServer {
       headers[k.toLowerCase()] = v.join(',');
     });
 
-    final openaiReq = await _parseJson(rewrite.bytes, res, sendErr: (s, t, m, r) async {
-      await _json(res, s, {
-        'error': {'message': m, 'type': t},
-      });
-    });
+    final openaiReq = await _parseJson(
+      rewrite.bytes,
+      res,
+      sendErr: (s, t, m, r) async {
+        await _json(res, s, {
+          'error': {'message': m, 'type': t},
+        });
+      },
+    );
     if (openaiReq == null) return;
 
     // 必须在完整解析 body 后判定:大 system prompt / 工具定义会让 "stream"
@@ -1023,7 +1226,9 @@ class ProxyServer {
       promptCacheKey: promptCacheKey is String ? promptCacheKey : null,
       ccBody: ccBody,
     );
-    final model = (openaiReq['model'] is String && (openaiReq['model'] as String).isNotEmpty)
+    final model =
+        (openaiReq['model'] is String &&
+            (openaiReq['model'] as String).isNotEmpty)
         ? openaiReq['model'] as String
         : CcDefaults.defaultModel;
     final completionId = 'chatcmpl-${newUuid().substring(0, 12)}';
@@ -1070,34 +1275,19 @@ class ProxyServer {
       successRequests++;
       return;
     }
-    log.info('[DEBUG] chat id=$completionId 收到 model=$model '
-        '${rewrite.alias != null ? 'alias=${rewrite.alias} ' : ''}'
-        'stream=$isStream messages=$msgCount tools=$toolCount '
-        'max_tokens=${openaiReq['max_tokens'] ?? '-'} '
-        'reasoning_effort=${openaiReq['reasoning_effort'] ?? '-'} '
-        'body=${rewrite.bytes.length}B '
-        'keys=${openaiReq.keys.join(',')}');
-
-    final result = await _forwardWithModelFallback(
-      alias: rewrite.alias,
-      ccBody: ccBody,
-      sessionId: sessionId,
-      incomingHeaders: headers,
+    log.info(
+      '[DEBUG] chat id=$completionId 收到 model=$model '
+      '${rewrite.alias != null ? 'alias=${rewrite.alias} ' : ''}'
+      'stream=$isStream messages=$msgCount tools=$toolCount '
+      'max_tokens=${openaiReq['max_tokens'] ?? '-'} '
+      'reasoning_effort=${openaiReq['reasoning_effort'] ?? '-'} '
+      'body=${rewrite.bytes.length}B '
+      'keys=${openaiReq.keys.join(',')}',
     );
-    if (result.attempts > 1) retriedRequests++;
 
-    if (!result.ok) {
-      log.error('POST /v1/chat/completions -> ${result.status} '
-          '(attempts=${result.attempts}, key=${result.key.masked})');
-      await _sendUpstreamError(result, (s, body) async {
-        await _json(res, s, body);
-      });
-      return;
-    }
-
-    log.info('POST /v1/chat/completions -> 200 (key=${result.key.masked}, '
-        'attempts=${result.attempts}, stream=$isStream)');
-
+    // 重试 / 重发 / 审计闭包都不依赖上游结果,先构建;上游拉取流式放在
+    // _chatStream 内(SSE 建立并持续保活之后)进行——上游慢 / 连续超时的
+    // 重试阶段客户端仍能收到字节,不会被静默掐断(Trae 4054 的根因)。
     // agent 回环(最后一条是工具结果)下,上游长上下文时偶发只输出
     // 一句「下一步计划」就以 finish=stop 收尾、不带 tool-call;IDE 收到
     // 正常 stop 会直接结束任务。这里准备一次自动续跑,由 _chatStream
@@ -1124,11 +1314,10 @@ class ProxyServer {
       continueGenerate = () async {
         final retryReq = Map<String, dynamic>.from(openaiReq);
         retryReq['messages'] = withReasoning(
-          List<dynamic>.from(messages as List)
-            ..add({
-              'role': 'user',
-              'content': '请继续执行:直接调用所需工具完成剩余操作,不要只输出计划或过渡语。',
-            }),
+          List<dynamic>.from(messages as List)..add({
+            'role': 'user',
+            'content': '请继续执行:直接调用所需工具完成剩余操作,不要只输出计划或过渡语。',
+          }),
         );
         final retryCc = buildCcRequest(
           retryReq,
@@ -1152,17 +1341,18 @@ class ProxyServer {
     if (isStream && messages is List) {
       loopRetry = (detail, excerpt) async {
         final retryReq = Map<String, dynamic>.from(openaiReq);
-        final safeExcerpt =
-            excerpt.length > 300 ? excerpt.substring(excerpt.length - 300) : excerpt;
+        final safeExcerpt = excerpt.length > 300
+            ? excerpt.substring(excerpt.length - 300)
+            : excerpt;
         retryReq['messages'] = withReasoning(
-          List<dynamic>.from(messages)
-            ..add({
-              'role': 'user',
-              'content': '检测到你刚才的回复陷入了重复循环($detail),'
-                  '重复片段摘录如下:\n$safeExcerpt\n'
-                  '请立即停止重复:不要复述已输出内容,换一种方式直接继续完成任务,'
-                  '需要调工具就直接调工具。',
-            }),
+          List<dynamic>.from(messages)..add({
+            'role': 'user',
+            'content':
+                '检测到你刚才的回复陷入了重复循环($detail),'
+                '重复片段摘录如下:\n$safeExcerpt\n'
+                '请立即停止重复:不要复述已输出内容,换一种方式直接继续完成任务,'
+                '需要调工具就直接调工具。',
+          }),
         );
         final retryCc = buildCcRequest(
           retryReq,
@@ -1211,26 +1401,66 @@ class ProxyServer {
       };
     }
 
-    // 流内 429(配额用尽/限流)兜底重发:免费模型优先在别名候选里换一个
-    // 没试过的模型(模型级限流,不烧 Key 配额);付费模型或免费候选试完则
-    // 直接换 Key —— 把当前 Key 标记冷却,forwardGenerate 会从池里挑另一个
-    // 未冷却的 Key(其内部同样带 HTTP 429 换 Key)。闭包维护已试模型集合,
-    // 无可再切换时返回 null,由 _chatStream 的循环降级到报错/假审批路径。
+    // 流内 429(配额用尽/限流)兜底重发。limits 是**按 Key 的配额**:免费
+    // 模型遇到带 limits 字样的 429 时,先给当前 Key 附带冷却标记(长周期
+    // 窗口:普通 5h / weekly 7d / month 30d),再换池里其它未冷却 Key 重试
+    // 同一模型;Key 池用尽才标记模型(次日 00:00 刷新)并切到没试过的候选
+    // 模型。免费模型的普通 429(无 limits 字样)仍优先换模型;付费模型直接
+    // 换 Key。闭包维护已试模型集合,无可再切换时返回 null,由 _chatStream
+    // 的循环降级到报错/假审批路径。
     final tried429Models = <String>{};
-    Future<UpstreamResult?> Function(KeyInfoLike currentKey, int? retryAfterSec)?
+    Future<UpstreamResult?> Function(
+      KeyInfoLike currentKey,
+      String? errorMessage,
+    )?
     resendAfterStream429;
     if (isStream) {
-      resendAfterStream429 = (currentKey, retryAfterSec) async {
+      resendAfterStream429 = (currentKey, errorMessage) async {
         final params = ccBody['params'];
         final alias = rewrite.alias;
-        final currentModel =
-            params is Map ? (params['model'] ?? '').toString() : '';
+        final currentModel = params is Map
+            ? (params['model'] ?? '').toString()
+            : '';
         if (currentModel.isNotEmpty) tried429Models.add(currentModel);
+        final isFree =
+            currentModel.isNotEmpty && CcFreeCatalog.isFree(currentModel);
+        final isLimits = isLimitsMessage(errorMessage);
 
-        // 免费模型:优先换模型(复用别名的候选表与停靠下标逻辑)
-        if (alias != null &&
-            params is Map &&
-            CcFreeCatalog.isFree(currentModel)) {
+        // 免费模型 + limits 429:避开模型前先换 Key 尝试 —— 当前 Key 按
+        // Key 附带冷却标记;池里还有其它未冷却 Key 就重试同一模型;
+        // Key 池用尽才标记模型(次日 00:00 刷新)。
+        var keyMarkedForLimits = false;
+        if (isFree && isLimits && currentKey is KeyInfo) {
+          keyMarkedForLimits = true;
+          pool.markRateLimited(
+            currentKey,
+            retryAfter: ccRateLimitCooldown(message: errorMessage),
+          );
+          if (pool.keys.any((k) => !k.isBlocked && k != currentKey)) {
+            log.warn(
+              '流内 429 limits:Key ${currentKey.masked} 已附带冷却标记,'
+              '换 Key 重试 $currentModel',
+            );
+            final retry = await upstream.forwardGenerate(
+              ccBody: ccBody,
+              sessionId: sessionId,
+              incomingHeaders: headers,
+            );
+            if (retry.attempts > 1) retriedRequests++;
+            return retry;
+          }
+          _markFreeModelLimited(
+            currentModel,
+            '流内 429 limits,Key 池已用尽',
+          );
+        } else if (isLimits) {
+          // 付费模型的流内 limits:仅标记 free 模型(内部对非 free 是 no-op)
+          _markFreeModelLimited(currentModel, '流内 429 limits');
+        }
+
+        // 免费模型:换模型(复用别名的候选表与停靠下标逻辑;limits 429 时
+        // 只有 Key 池用尽才会走到这里)
+        if (alias != null && params is Map && isFree) {
           final candidate = _nextFallbackCandidate(alias, tried429Models);
           if (candidate != null) {
             params['model'] = candidate;
@@ -1250,14 +1480,13 @@ class ProxyServer {
         }
 
         // 付费模型(或免费候选已试完):换 Key。先按 HTTP 429 的语义把当前
-        // Key 标记限流冷却;池里还有其它未冷却 Key 才切换重发,单 Key /
-        // 全部冷却 → 返回 null 交降级路径。
-        if (currentKey is KeyInfo) {
+        // Key 标记限流冷却(上面 limits 分支已标记过的不重复计数);池里
+        // 还有其它未冷却 Key 才切换重发,单 Key / 全部冷却 → 返回 null
+        // 交降级路径。
+        if (currentKey is KeyInfo && !keyMarkedForLimits) {
           pool.markRateLimited(
             currentKey,
-            retryAfter: retryAfterSec != null
-                ? Duration(seconds: retryAfterSec.clamp(5, 120))
-                : null,
+            retryAfter: ccRateLimitCooldown(message: errorMessage),
           );
         }
         if (pool.keys.any((k) => !k.isBlocked && k != currentKey)) {
@@ -1278,7 +1507,11 @@ class ProxyServer {
     // 自动续流:收尾不再弹假审批,改为连问 3 轮综合审计;
     // 任一轮判未完成就直接续跑,三轮都判已完成才静默收尾。
     // clientGone 由 _chatStream 注入:心跳确认客户端已断开时立即中止审计。
-    Future<bool?> Function(String turnText, int round, bool Function()? clientGone)?
+    Future<bool?> Function(
+      String turnText,
+      int round,
+      bool Function()? clientGone,
+    )?
     auditTask;
     if (isStream && autoContinueStream && toolCount > 0) {
       auditTask = (turnText, round, clientGone) => _auditTaskDone(
@@ -1295,10 +1528,17 @@ class ProxyServer {
     if (isStream) {
       await _chatStream(
         res,
-        result,
+        (shouldAbort) => _forwardWithModelFallback(
+          alias: rewrite.alias,
+          ccBody: ccBody,
+          sessionId: sessionId,
+          incomingHeaders: headers,
+          shouldAbort: shouldAbort,
+        ),
         model,
         completionId,
         created,
+        preResponseTimeout: preResponseTimeout,
         continueGenerate: continueGenerate,
         loopRetry: loopRetry,
         askTool: askTool,
@@ -1308,6 +1548,27 @@ class ProxyServer {
         resendAfterStream429: resendAfterStream429,
       );
     } else {
+      final result = await _forwardWithModelFallback(
+        alias: rewrite.alias,
+        ccBody: ccBody,
+        sessionId: sessionId,
+        incomingHeaders: headers,
+      );
+      if (result.attempts > 1) retriedRequests++;
+      if (!result.ok) {
+        log.error(
+          'POST /v1/chat/completions -> ${result.status} '
+          '(attempts=${result.attempts}, key=${result.key.masked})',
+        );
+        await _sendUpstreamError(result, (s, body) async {
+          await _json(res, s, body);
+        });
+        return;
+      }
+      log.info(
+        'POST /v1/chat/completions -> 200 (key=${result.key.masked}, '
+        'attempts=${result.attempts}, stream=false)',
+      );
       await _chatNonStream(
         res,
         result,
@@ -1321,18 +1582,27 @@ class ProxyServer {
 
   Future<void> _chatStream(
     HttpResponse res,
-    UpstreamResult result,
+    Future<UpstreamResult> Function(bool Function() shouldAbort)
+    fetchUpstream,
     String model,
     String completionId,
     int created, {
+    Duration? preResponseTimeout,
     Future<UpstreamResult?> Function()? continueGenerate,
     Future<UpstreamResult?> Function(String detail, String excerpt)? loopRetry,
     Future<UpstreamResult?> Function()? reasoningRepair,
-    Future<UpstreamResult?> Function(KeyInfoLike currentKey, int? retryAfterSec)?
+    Future<UpstreamResult?> Function(
+      KeyInfoLike currentKey,
+      String? errorMessage,
+    )?
     resendAfterStream429,
     String? askTool,
     String? lastRole,
-    Future<bool?> Function(String turnText, int round, bool Function()? clientGone)?
+    Future<bool?> Function(
+      String turnText,
+      int round,
+      bool Function()? clientGone,
+    )?
     auditTask,
   }) async {
     streamRequests++;
@@ -1348,6 +1618,11 @@ class ProxyServer {
     Timer? keepalive;
     // 被扣住的 finish=stop 块(见 pumpLines 回调),用于改写成假审批。
     List<String>? heldFinishEvents;
+    // continueOnce 以「零输出」失败(上游没报错、也没写出任何内容,典型:
+    // 长思考烧满 max_tokens 以 finish=length 收尾)时置位。这种失败客户端
+    // 没收到任何内容,重发一次仍有机会换出正常输出;其它失败(客户端断开/
+    // 超时/网络/上游报错/已有部分输出)保持 false,不重试以免重复内容。
+    var contZeroOutputFail = false;
 
     Future<void> writeOut(String s) async {
       await writer.write(s);
@@ -1375,6 +1650,7 @@ class ProxyServer {
     // 否则返回扣留的 finish 块(只叙述的收尾),留给审计决定继续还是收尾。
     Future<({String text, List<String>? heldFinish, bool closed})?>
     continueOnce() async {
+      contZeroOutputFail = false;
       final generator = continueGenerate;
       if (generator == null) return null;
       if (writer.clientGone) return null;
@@ -1428,8 +1704,14 @@ class ProxyServer {
       if (cont.upstreamError != null ||
           cont.incompleteDetail() != null ||
           !cont.hasOutput) {
-        log.warn('自动续流续跑未产出可用结果(finish=${cont.debugFinishReason} '
-            'hasOutput=${cont.hasOutput} upstreamError=${cont.upstreamError})');
+        log.warn(
+          '自动续流续跑未产出可用结果(finish=${cont.debugFinishReason} '
+          'hasOutput=${cont.hasOutput} upstreamError=${cont.upstreamError} '
+          'outputTokens=${cont.outputTokens})',
+        );
+        // 零输出且上游没报错(典型:长思考烧满输出配额以 length 收尾):
+        // 客户端没收到任何内容,标记可重试,由调用方决定是否再续一轮。
+        contZeroOutputFail = cont.upstreamError == null && !cont.hasOutput;
         return null;
       }
       translator = cont;
@@ -1496,14 +1778,16 @@ class ProxyServer {
           if (held != null) {
             await writeOut(held.join());
           } else {
-            await writeOut(OpenAiSseTranslator.makeChunk(
-              completionId,
-              created,
-              model,
-              {},
-              'stop',
-              null,
-            ));
+            await writeOut(
+              OpenAiSseTranslator.makeChunk(
+                completionId,
+                created,
+                model,
+                {},
+                'stop',
+                null,
+              ),
+            );
           }
           await writeOut(translator.doneEvent);
           return 'audit-done';
@@ -1589,7 +1873,9 @@ class ProxyServer {
         } else {
           await writeOut(
             tailEvents.join().replaceAll(
-              RegExp(r'"finish_reason":"(?:stop|length|pause_turn|content_filter)"'),
+              RegExp(
+                r'"finish_reason":"(?:stop|length|pause_turn|content_filter)"',
+              ),
               '"finish_reason":"tool_calls"',
             ),
           );
@@ -1613,10 +1899,20 @@ class ProxyServer {
         }
         final handled = await autoAuditFinish(turnText: translator.auditText);
         if (writer.clientGone) return true;
-        log.warn(handled == null
-            ? '流中断($reason),自动续流未能收尾,按原路径上报错误'
-            : '流中断($reason),自动续流已收尾($handled)');
-        return handled != null;
+        if (handled != null) {
+          log.warn('流中断($reason),自动续流已收尾($handled)');
+          return true;
+        }
+        // 审计与续跑都救不回来:还有提问工具就降级假审批,把「任务是否已
+        // 完成/是否继续」交给用户决定,而不是直接抛错把任务打死(无提问
+        // 工具时 emitAsk 返回 false,调用方保持原报错行为)。扣留的 finish
+        // 块作为 tail 传下去,finish_reason 会被改写成 tool_calls 并保留 usage。
+        log.warn('流中断($reason),自动续流未能收尾,降级为假审批/报错');
+        return emitAsk(
+          question: '模型连接中断($reason)。当前任务是否已完成?',
+          tailEvents: heldFinishEvents ?? const [],
+          logText: '流中断($reason)',
+        );
       }
       if (auditTask != null) {
         log.warn('流中断($reason):本回合零输出,无内容可审计,直接降级为假审批/报错');
@@ -1691,6 +1987,16 @@ class ProxyServer {
         log.warn('自动续跑($why):第 $autoContinues/$maxAutoContinues 次续跑重试');
         final cont = await continueOnce();
         if (cont == null) {
+          // 零输出收尾(典型:长思考烧满输出配额以 length 收尾)且还有预算:
+          // 客户端没收到任何内容,重发一次仍有机会换出正常输出;其它失败
+          // 或预算用尽才降级到审批/报错路径。
+          if (contZeroOutputFail && autoContinues < maxAutoContinues) {
+            log.warn(
+              '自动续跑($why):续跑零输出收尾,预算内再续一次'
+              '(已续 $autoContinues/$maxAutoContinues)',
+            );
+            continue;
+          }
           log.warn('自动续跑($why)未产出可用结果,降级到审批/报错路径');
           return null;
         }
@@ -1718,26 +2024,92 @@ class ProxyServer {
     }
 
     try {
-      // 上游已 200:立即建立 SSE 并先发一条保活注释行。
-      // 联网搜索 / 长思考的首字静默期可达几分钟,这段静默必须让客户端
-      // 持续收到字节,否则 IDE 会按首字节/读空闲超时掐断连接(即「断流」)。
+      // 立即建立 SSE 并先发一条保活注释行——先于上游拉取:上游重试阶段与
+      // 联网搜索 / 长思考的首字静默期都可达几分钟,这些静默必须让客户端
+      // 持续收到字节,否则 IDE 会按首字节/读空闲超时掐断连接(即「断流」/
+      // 自定义模型请求失败 4054)。
       await _beginSse(res);
       // 注释行只是字节,部分客户端(严格 SSE 客户端/自研 agent)会跳过注释,
       // 仍按「首个 data 事件」计时。这里立刻发一个合法的空 delta 数据块,
       // 保证首字静默期开始前已有可解析的 data 事件。
-      await writeOut(OpenAiSseTranslator.makeChunk(
-        completionId,
-        created,
-        model,
-        {'role': 'assistant', 'content': ''},
-        null,
-        null,
-      ));
+      await writeOut(
+        OpenAiSseTranslator.makeChunk(
+          completionId,
+          created,
+          model,
+          {'role': 'assistant', 'content': ''},
+          null,
+          null,
+        ),
+      );
       await writeOut(': keepalive\n\n');
       keepalive = _startKeepalive(
         writer.write,
         ': keepalive\n\n',
         onTick: () => keepalives++,
+      );
+
+      // 拉取上游(含换 Key / 换模型重试)。SSE 已建立且保活在打,上游慢或
+      // 连续超时的整个重试阶段客户端都在持续收到字节,不会被静默掐断。
+      // shouldAbort:客户端已断开(保活写失败)或建连总时限到点即停止重试。
+      final timeout = preResponseTimeout;
+      final deadlineAt = timeout != null && timeout > Duration.zero
+          ? DateTime.now().add(timeout)
+          : null;
+      final result = await fetchUpstream(() {
+        if (writer.clientGone) return true;
+        return deadlineAt != null && DateTime.now().isAfter(deadlineAt);
+      });
+      if (result.attempts > 1) retriedRequests++;
+      if (!result.ok) {
+        // 建连前失败:SSE 已建立,无法再回 HTTP 状态码,改在流内报错。
+        // 本回合零输出,emitInterruptAsk 会跳过审计直接降级假审批/报错。
+        if (writer.clientGone) {
+          endReason = result.aborted
+              ? 'client-gone(pre-200)'
+              : 'pre-upstream-gone';
+          return;
+        }
+        final mapped = mapCcError(result.status, bodyText(result.bodyBytes));
+        log.error(
+          'POST /v1/chat/completions -> ${result.status} '
+          '(attempts=${result.attempts}, key=${result.key.masked}, '
+          'aborted=${result.aborted}, stream=true)',
+        );
+        final errType = result.aborted
+            ? 'server_error'
+            : ((mapped.body['error'] as Map?)?['type'] ?? 'upstream_error')
+                  .toString();
+        final errMsg = result.aborted
+            ? '上游响应超时:建连总时限 ${preResponseTimeout!.inSeconds}s '
+              '内未建立连接(已尝试 ${result.attempts} 次)'
+            : (errorMessageOf(mapped.body) ??
+                  'CC API error (${result.status})');
+        if (await emitInterruptAsk(
+          result.aborted ? '上游长时间无响应' : '上游连接失败',
+        )) {
+          failedRequests++;
+          endReason = result.aborted
+              ? 'interrupt-ask(pre-200-timeout)'
+              : 'interrupt-ask(pre-upstream ${result.status})';
+          return;
+        }
+        await writeOut(
+          'data: ${jsonEncode({
+            'error': {'message': errMsg, 'type': errType},
+            if (!result.aborted && mapped.retryAfter != null)
+              'retry_after': mapped.retryAfter,
+          })}\n\n',
+        );
+        failedRequests++;
+        endReason = result.aborted
+            ? 'pre-200-timeout'
+            : 'pre-upstream-error(${result.status})';
+        return;
+      }
+      log.info(
+        'POST /v1/chat/completions -> 200 (key=${result.key.masked}, '
+        'attempts=${result.attempts}, stream=true)',
       );
 
       // 首轮 pump 回调:translator 在尾部三连复读 / 同工具连调时抛 LoopBreak,
@@ -1789,11 +2161,13 @@ class ProxyServer {
         final excerpt = translator.loopExcerpt;
         log.warn('检测到模型循环(${lb.detail}),掐断上游并带循环提示重问一次');
         // 后台排空旧上游残余,不阻塞重提;失败即弃(连接回收由 GC 兜底)。
-        unawaited(Future(() async {
-          try {
-            await result.response!.drain<void>();
-          } catch (_) {}
-        }));
+        unawaited(
+          Future(() async {
+            try {
+              await result.response!.drain<void>();
+            } catch (_) {}
+          }),
+        );
         heldFinishEvents = null;
         UpstreamResult? retry;
         try {
@@ -1808,9 +2182,11 @@ class ProxyServer {
             endReason = 'interrupt-ask(loop-retry-failed)';
             return;
           }
-          await writeOut('data: ${jsonEncode({
-            'error': {'message': 'Model stuck in a loop', 'type': 'proxy_error'},
-          })}\n\n');
+          await writeOut(
+            'data: ${jsonEncode({
+              'error': {'message': 'Model stuck in a loop', 'type': 'proxy_error'},
+            })}\n\n',
+          );
           failedRequests++;
           endReason = 'loop-retry-failed';
           return;
@@ -1835,19 +2211,23 @@ class ProxyServer {
           // 重提后仍然循环:不再重试,按中断收尾,避免无限套娃。
           log.warn('重提后仍然循环(${lb2.detail}),按中断收尾');
           final retryResp = retry.response;
-          unawaited(Future(() async {
-            try {
-              await retryResp!.drain<void>();
-            } catch (_) {}
-          }));
+          unawaited(
+            Future(() async {
+              try {
+                await retryResp!.drain<void>();
+              } catch (_) {}
+            }),
+          );
           if (await emitInterruptAsk('模型陷入重复循环')) {
             failedRequests++;
             endReason = 'interrupt-ask(loop-again)';
             return;
           }
-          await writeOut('data: ${jsonEncode({
-            'error': {'message': 'Model stuck in a loop', 'type': 'proxy_error'},
-          })}\n\n');
+          await writeOut(
+            'data: ${jsonEncode({
+              'error': {'message': 'Model stuck in a loop', 'type': 'proxy_error'},
+            })}\n\n',
+          );
           failedRequests++;
           endReason = 'loop-again';
           return;
@@ -1877,14 +2257,13 @@ class ProxyServer {
         if (resendAfterStream429 != null &&
             upstreamErr['status'] == 429 &&
             !translator.hasOutput) {
-          final retryAfterSec = body is Map && body['retry_after'] is num
-              ? (body['retry_after'] as num).toInt()
-              : null;
+          // 错误消息决定 Key 冷却窗口(普通 5h / weekly 7d / month 30d)
+          var err429Msg = errorMessageOf(body);
           var curKey = result.key;
           while (true) {
             UpstreamResult? retry429;
             try {
-              retry429 = await resendAfterStream429(curKey, retryAfterSec);
+              retry429 = await resendAfterStream429(curKey, err429Msg);
             } catch (e) {
               log.warn('流内 429 切换重发请求失败: $e');
             }
@@ -1939,6 +2318,7 @@ class ProxyServer {
                 cont.hasOutput) {
               break;
             }
+            err429Msg = errorMessageOf(contErr['body']) ?? err429Msg;
             curKey = retry429.key;
           }
         }
@@ -1990,7 +2370,9 @@ class ProxyServer {
           // 429 已在上方按「免费换模型 / 付费换 Key」处理过,这里不再立即续;
           // 其余 4xx 同样不续(重发大概率复现)。
           if (isRetryableStreamUpstreamError(upstreamErr)) {
-            final r = await tryAutoResume(why: 'upstream-${upstreamErr['status']}');
+            final r = await tryAutoResume(
+              why: 'upstream-${upstreamErr['status']}',
+            );
             if (r != null && r.closed) {
               failedRequests++;
               endReason = 'auto-resume(upstream-error)';
@@ -2016,12 +2398,12 @@ class ProxyServer {
             endReason = 'interrupt-ask(upstream-error)';
             return;
           }
-          await writeOut('data: ${jsonEncode({
-            'error': body is Map && body['error'] is Map
-                ? body['error']
-                : {'message': '$body', 'type': 'upstream_error'},
-            'retry_after': body is Map ? (body['retry_after'] ?? 10) : 10,
-          })}\n\n');
+          await writeOut(
+            'data: ${jsonEncode({
+              'error': body is Map && body['error'] is Map ? body['error'] : {'message': '$body', 'type': 'upstream_error'},
+              'retry_after': body is Map ? (body['retry_after'] ?? 10) : 10,
+            })}\n\n',
+          );
           await writeOut(translator.doneEvent);
           failedRequests++;
           endReason = 'upstream-error-event';
@@ -2058,13 +2440,12 @@ class ProxyServer {
           endReason = 'interrupt-ask(incomplete: $incomplete)';
           return;
         }
-        await writeOut('data: ${jsonEncode({
-          'error': {
-            'message': incompleteUpstreamError(incomplete).body['error']['message'],
-            'type': 'rate_limit_error',
-          },
-          'retry_after': 10,
-        })}\n\n');
+        await writeOut(
+          'data: ${jsonEncode({
+            'error': {'message': incompleteUpstreamError(incomplete).body['error']['message'], 'type': 'rate_limit_error'},
+            'retry_after': 10,
+          })}\n\n',
+        );
         await writeOut(translator.doneEvent);
         failedRequests++;
         endReason = 'incomplete($incomplete)';
@@ -2098,10 +2479,12 @@ class ProxyServer {
           return;
         }
         const msg = 'Empty response from upstream (zero output tokens)';
-        await writeOut('data: ${jsonEncode({
-          'error': {'message': msg, 'type': 'rate_limit_error'},
-          'retry_after': 10,
-        })}\n\n');
+        await writeOut(
+          'data: ${jsonEncode({
+            'error': {'message': msg, 'type': 'rate_limit_error'},
+            'retry_after': 10,
+          })}\n\n',
+        );
         failedRequests++;
         endReason = 'empty-upstream';
         return;
@@ -2116,8 +2499,10 @@ class ProxyServer {
           translator.finishedWithStop &&
           translator.toolCallCount == 0 &&
           translator.textLength <= 200) {
-        log.warn('上游回合仅叙述无工具调用(finish=stop, '
-            'textLen=${translator.textLength}),自动续跑一次');
+        log.warn(
+          '上游回合仅叙述无工具调用(finish=stop, '
+          'textLen=${translator.textLength}),自动续跑一次',
+        );
         UpstreamResult? retry;
         try {
           retry = await continueGenerate();
@@ -2173,8 +2558,10 @@ class ProxyServer {
             endReason = 'success(continued)';
             return;
           }
-          log.warn('续跑未产出可用结果(finish=${cont.debugFinishReason} '
-              'hasOutput=${cont.hasOutput} upstreamError=${cont.upstreamError})');
+          log.warn(
+            '续跑未产出可用结果(finish=${cont.debugFinishReason} '
+            'hasOutput=${cont.hasOutput} upstreamError=${cont.upstreamError})',
+          );
         } else if (retry != null) {
           log.warn('续跑上游返回 ${retry.status},按原始回合收尾');
         }
@@ -2253,20 +2640,20 @@ class ProxyServer {
         endReason = 'interrupt-ask(hard-idle-timeout)';
         return;
       }
-      await writeOut('data: ${jsonEncode({
-        'error': {
-          'message': 'Response timeout - request timed out',
-          'type': 'rate_limit_error',
-        },
-        'retry_after': 5,
-      })}\n\n');
+      await writeOut(
+        'data: ${jsonEncode({
+          'error': {'message': 'Response timeout - request timed out', 'type': 'rate_limit_error'},
+          'retry_after': 5,
+        })}\n\n',
+      );
       failedRequests++;
       endReason = 'hard-idle-timeout';
     } catch (e) {
       log.error('上游流出错 /v1/chat/completions: $e');
       // 仅对可重试的瞬时网络/IO 故障自动续跑;StateError 等代理自身异常不续,
       // 直接走原有假审批/报错,避免把代理 bug 当成上游抖动反复重发。
-      final transientNetwork = e is HttpException ||
+      final transientNetwork =
+          e is HttpException ||
           e is SocketException ||
           e is HandshakeException ||
           e is TimeoutException;
@@ -2297,25 +2684,29 @@ class ProxyServer {
         endReason = 'interrupt-ask(error: $e)';
         return;
       }
-      await writeOut('data: ${jsonEncode({
-        'error': {'message': '$e', 'type': 'proxy_error'},
-      })}\n\n');
+      await writeOut(
+        'data: ${jsonEncode({
+          'error': {'message': '$e', 'type': 'proxy_error'},
+        })}\n\n',
+      );
       failedRequests++;
       endReason = 'error: $e';
     } finally {
       keepalive?.cancel();
       final elapsed = DateTime.now().difference(startedAt).inMilliseconds;
-      log.info('[DEBUG] chat 流结束 id=$completionId reason=$endReason '
-          'elapsed=${elapsed}ms lines=$lineCount types=$typeHistogram '
-          'first=$firstType(+${firstMs ?? '-'}ms) '
-          'finish=${translator.debugFinishReason} '
-          'tokens=${translator.inputTokens}/${translator.outputTokens} '
-          'clientGone=${writer.clientGone} '
-          'writeError=${writer.writeError ?? '-'} '
-          'keepalives=$keepalives hasOutput=${translator.hasOutput} '
-          'text="${translator.textPreview}" '
-          'reasoning="${translator.reasoningPreview}" '
-          'upstreamError=${translator.upstreamError}');
+      log.info(
+        '[DEBUG] chat 流结束 id=$completionId reason=$endReason '
+        'elapsed=${elapsed}ms lines=$lineCount types=$typeHistogram '
+        'first=$firstType(+${firstMs ?? '-'}ms) '
+        'finish=${translator.debugFinishReason} '
+        'tokens=${translator.inputTokens}/${translator.outputTokens} '
+        'clientGone=${writer.clientGone} '
+        'writeError=${writer.writeError ?? '-'} '
+        'keepalives=$keepalives hasOutput=${translator.hasOutput} '
+        'text="${translator.textPreview}" '
+        'reasoning="${translator.reasoningPreview}" '
+        'upstreamError=${translator.upstreamError}',
+      );
       await _closeQuietly(res);
     }
   }
@@ -2365,7 +2756,9 @@ class ProxyServer {
               'type': 'function',
               'function': {
                 'name': (event['toolName'] ?? '').toString(),
-                'arguments': rawInput is String ? rawInput : jsonEncode(rawInput ?? {}),
+                'arguments': rawInput is String
+                    ? rawInput
+                    : jsonEncode(rawInput ?? {}),
               },
             });
             break;
@@ -2397,11 +2790,13 @@ class ProxyServer {
       return;
     }
 
-    log.info('[DEBUG] chat(nonstream) id=$completionId 读取完成 '
-        'textLen=${fullText.length} reasoningLen=${reasoningContent.length} '
-        'toolCalls=${toolCalls?.length ?? 0} finish=$finishReason '
-        'sawFinish=$sawFinish upstreamError=${upstreamError == null ? '-' : 'yes'} '
-        'text="${fullText.length > 120 ? '${fullText.substring(0, 120)}…' : fullText}"');
+    log.info(
+      '[DEBUG] chat(nonstream) id=$completionId 读取完成 '
+      'textLen=${fullText.length} reasoningLen=${reasoningContent.length} '
+      'toolCalls=${toolCalls?.length ?? 0} finish=$finishReason '
+      'sawFinish=$sawFinish upstreamError=${upstreamError == null ? '-' : 'yes'} '
+      'text="${fullText.length > 120 ? '${fullText.substring(0, 120)}…' : fullText}"',
+    );
 
     if (upstreamError != null) {
       // 上游要求历史里的 assistant 消息都带回 reasoning_content(thinking 模型),
@@ -2409,8 +2804,8 @@ class ProxyServer {
       final errBody = upstreamError!['body'];
       if (reasoningRepair != null &&
           isMissingReasoningContentError(
-          errBody is Map ? Map<String, dynamic>.from(errBody) : null,
-        )) {
+            errBody is Map ? Map<String, dynamic>.from(errBody) : null,
+          )) {
         log.warn('上游要求历史 assistant 消息回传 reasoning_content,补齐后重发');
         final repaired = await reasoningRepair();
         if (repaired != null && repaired.ok && repaired.response != null) {
@@ -2459,13 +2854,18 @@ class ProxyServer {
                 case 'finish-step':
                 case 'finish':
                   sawFinish = true;
-                  finishReason = mapFinishReason(event['finishReason'] ?? 'stop');
+                  finishReason = mapFinishReason(
+                    event['finishReason'] ?? 'stop',
+                  );
                   final u = event['totalUsage'] ?? event['usage'];
                   if (u is Map) usage = Map<String, dynamic>.from(u);
                   break;
                 case 'error':
                   final mapped = mapCcEventError(event);
-                  upstreamError = {'status': mapped.status, 'body': mapped.body};
+                  upstreamError = {
+                    'status': mapped.status,
+                    'body': mapped.body,
+                  };
                   break;
                 default:
                   break;
@@ -2537,7 +2937,8 @@ class ProxyServer {
       'usage': {
         'prompt_tokens': (u['inputTokens'] as num?)?.toInt() ?? 0,
         'completion_tokens': (u['outputTokens'] as num?)?.toInt() ?? 0,
-        'total_tokens': ((u['inputTokens'] as num?)?.toInt() ?? 0) +
+        'total_tokens':
+            ((u['inputTokens'] as num?)?.toInt() ?? 0) +
             ((u['outputTokens'] as num?)?.toInt() ?? 0),
         'prompt_tokens_details': {
           'cached_tokens': (u['cachedInputTokens'] as num?)?.toInt() ?? 0,
@@ -2550,9 +2951,12 @@ class ProxyServer {
   // ── POST /v1/messages ───────────────────────────
 
   Future<void> _handleMessages(HttpRequest req, HttpResponse res) async {
-    final bytes = await _readBodyChecked(req, sendErr: (s, t, m, r) async {
-      await _anthropicError(res, s, t, m, r);
-    });
+    final bytes = await _readBodyChecked(
+      req,
+      sendErr: (s, t, m, r) async {
+        await _anthropicError(res, s, t, m, r);
+      },
+    );
     if (bytes == null) return;
     final rewrite = _applyVirtualModel(bytes);
     final headers = <String, String>{};
@@ -2561,9 +2965,13 @@ class ProxyServer {
       headers[k.toLowerCase()] = v.join(',');
     });
 
-    final anthropicReq = await _parseJson(rewrite.bytes, res, sendErr: (s, t, m, r) async {
-      await _anthropicError(res, s, t, m, r);
-    });
+    final anthropicReq = await _parseJson(
+      rewrite.bytes,
+      res,
+      sendErr: (s, t, m, r) async {
+        await _anthropicError(res, s, t, m, r);
+      },
+    );
     if (anthropicReq == null) return;
 
     // 与 chat 端点一致:以完整解析后的 stream 字段为准,避免大 body 误判
@@ -2582,7 +2990,9 @@ class ProxyServer {
       promptCacheKey: null,
       ccBody: ccBody,
     );
-    final model = (anthropicReq['model'] is String && (anthropicReq['model'] as String).isNotEmpty)
+    final model =
+        (anthropicReq['model'] is String &&
+            (anthropicReq['model'] as String).isNotEmpty)
         ? anthropicReq['model'] as String
         : CcDefaults.defaultModel;
 
@@ -2595,8 +3005,10 @@ class ProxyServer {
     if (result.attempts > 1) retriedRequests++;
 
     if (!result.ok) {
-      log.error('POST /v1/messages -> ${result.status} '
-          '(attempts=${result.attempts}, key=${result.key.masked})');
+      log.error(
+        'POST /v1/messages -> ${result.status} '
+        '(attempts=${result.attempts}, key=${result.key.masked})',
+      );
       await _sendUpstreamError(result, (s, body) {
         final err = body['error'] as Map<String, dynamic>;
         return _anthropicError(
@@ -2610,8 +3022,10 @@ class ProxyServer {
       return;
     }
 
-    log.info('POST /v1/messages -> 200 (key=${result.key.masked}, '
-        'attempts=${result.attempts}, stream=$isStream)');
+    log.info(
+      'POST /v1/messages -> 200 (key=${result.key.masked}, '
+      'attempts=${result.attempts}, stream=$isStream)',
+    );
 
     if (isStream) {
       await _messagesStream(res, result, model);
@@ -2681,21 +3095,22 @@ class ProxyServer {
       }
     } on TimeoutException catch (_) {
       log.warn('上游流连续静默超过硬上限 /v1/messages');
-      await writeOut('event: error\ndata: ${jsonEncode({
-        'type': 'error',
-        'error': {
-          'type': 'rate_limit_error',
-          'message': 'Response timeout - request timed out',
-        },
-        'retry_after': 5,
-      })}\n\n');
+      await writeOut(
+        'event: error\ndata: ${jsonEncode({
+          'type': 'error',
+          'error': {'type': 'rate_limit_error', 'message': 'Response timeout - request timed out'},
+          'retry_after': 5,
+        })}\n\n',
+      );
       failedRequests++;
     } catch (e) {
       log.error('上游流出错 /v1/messages: $e');
-      await writeOut('event: error\ndata: ${jsonEncode({
-        'type': 'error',
-        'error': {'type': 'internal_error', 'message': '$e'},
-      })}\n\n');
+      await writeOut(
+        'event: error\ndata: ${jsonEncode({
+          'type': 'error',
+          'error': {'type': 'internal_error', 'message': '$e'},
+        })}\n\n',
+      );
       failedRequests++;
     } finally {
       keepalive?.cancel();
@@ -2745,7 +3160,9 @@ class ProxyServer {
               'type': 'function',
               'function': {
                 'name': (event['toolName'] ?? '').toString(),
-                'arguments': rawInput is String ? rawInput : jsonEncode(rawInput ?? {}),
+                'arguments': rawInput is String
+                    ? rawInput
+                    : jsonEncode(rawInput ?? {}),
               },
             });
             break;
@@ -2766,8 +3183,13 @@ class ProxyServer {
       }, idle: nonStreamIdleTimeout);
     } on TimeoutException catch (_) {
       res.headers.set('Retry-After', '5');
-      await _anthropicError(res, 429, 'rate_limit_error',
-          'Response timeout - request timed out', 5);
+      await _anthropicError(
+        res,
+        429,
+        'rate_limit_error',
+        'Response timeout - request timed out',
+        5,
+      );
       failedRequests++;
       return;
     }
@@ -2787,22 +3209,42 @@ class ProxyServer {
     final incomplete = incompleteUpstreamDetail(sawFinish, finishReason);
     if (incomplete != null) {
       final err = incompleteUpstreamError(incomplete);
-      await _anthropicError(res, err.status, 'upstream_error',
-          err.body['error']['message'] as String, err.retryAfter);
+      await _anthropicError(
+        res,
+        err.status,
+        'upstream_error',
+        err.body['error']['message'] as String,
+        err.retryAfter,
+      );
       failedRequests++;
       return;
     }
     if (fullText.isEmpty &&
         thinkingText.isEmpty &&
         (toolCalls == null || toolCalls!.isEmpty)) {
-      await _anthropicError(res, 429, 'rate_limit_error',
-          'Empty response from upstream (zero output tokens)', 10);
+      await _anthropicError(
+        res,
+        429,
+        'rate_limit_error',
+        'Empty response from upstream (zero output tokens)',
+        10,
+      );
       failedRequests++;
       return;
     }
 
-    await _json(res, 200,
-        buildAnthropicResponse(model, fullText, toolCalls, finishReason, usage, thinkingText));
+    await _json(
+      res,
+      200,
+      buildAnthropicResponse(
+        model,
+        fullText,
+        toolCalls,
+        finishReason,
+        usage,
+        thinkingText,
+      ),
+    );
     successRequests++;
   }
 
@@ -2820,7 +3262,8 @@ class ProxyServer {
     if (retryAfter != null) body['retry_after'] = retryAfter;
     res.statusCode = status;
     res.headers.contentType = ContentType.json;
-    if (retryAfter != null) res.headers.set('Retry-After', retryAfter.toString());
+    if (retryAfter != null)
+      res.headers.set('Retry-After', retryAfter.toString());
     res.write(jsonEncode(body));
     await res.close();
   }
@@ -2828,9 +3271,12 @@ class ProxyServer {
   // ── POST /v1/responses ──────────────────────────
 
   Future<void> _handleResponses(HttpRequest req, HttpResponse res) async {
-    final bytes = await _readBodyChecked(req, sendErr: (s, t, m, r) async {
-      await _responsesError(res, s, t, m, r);
-    });
+    final bytes = await _readBodyChecked(
+      req,
+      sendErr: (s, t, m, r) async {
+        await _responsesError(res, s, t, m, r);
+      },
+    );
     if (bytes == null) return;
     final rewrite = _applyVirtualModel(bytes);
     final headers = <String, String>{};
@@ -2839,9 +3285,13 @@ class ProxyServer {
       headers[k.toLowerCase()] = v.join(',');
     });
 
-    final respReq = await _parseJson(rewrite.bytes, res, sendErr: (s, t, m, r) async {
-      await _responsesError(res, s, t, m, r);
-    });
+    final respReq = await _parseJson(
+      rewrite.bytes,
+      res,
+      sendErr: (s, t, m, r) async {
+        await _responsesError(res, s, t, m, r);
+      },
+    );
     if (respReq == null) return;
 
     if (respReq['previous_response_id'] != null) {
@@ -2858,7 +3308,13 @@ class ProxyServer {
     final chatReq = convertResponsesToChat(respReq);
     final messages = chatReq['messages'];
     if (messages is! List || messages.isEmpty) {
-      await _responsesError(res, 400, 'invalid_request_error', 'input is required', null);
+      await _responsesError(
+        res,
+        400,
+        'invalid_request_error',
+        'input is required',
+        null,
+      );
       return;
     }
 
@@ -2875,7 +3331,8 @@ class ProxyServer {
       promptCacheKey: promptCacheKey is String ? promptCacheKey : null,
       ccBody: ccBody,
     );
-    final model = (chatReq['model'] is String && (chatReq['model'] as String).isNotEmpty)
+    final model =
+        (chatReq['model'] is String && (chatReq['model'] as String).isNotEmpty)
         ? chatReq['model'] as String
         : CcDefaults.defaultModel;
     final responseId = newResponsesId('resp_');
@@ -2886,7 +3343,9 @@ class ProxyServer {
       'temperature': respReq['temperature'],
       'top_p': respReq['top_p'],
       'reasoning': respReq['reasoning'],
-      'tool_choice': respReq['tool_choice'] is String ? respReq['tool_choice'] : 'auto',
+      'tool_choice': respReq['tool_choice'] is String
+          ? respReq['tool_choice']
+          : 'auto',
       'tools': respReq['tools'] ?? const [],
       'input': respReq['input'],
     };
@@ -2900,8 +3359,10 @@ class ProxyServer {
     if (result.attempts > 1) retriedRequests++;
 
     if (!result.ok) {
-      log.error('POST /v1/responses -> ${result.status} '
-          '(attempts=${result.attempts}, key=${result.key.masked})');
+      log.error(
+        'POST /v1/responses -> ${result.status} '
+        '(attempts=${result.attempts}, key=${result.key.masked})',
+      );
       await _sendUpstreamError(result, (s, body) {
         final err = body['error'] as Map<String, dynamic>;
         return _responsesError(
@@ -2915,13 +3376,22 @@ class ProxyServer {
       return;
     }
 
-    log.info('POST /v1/responses -> 200 (key=${result.key.masked}, '
-        'attempts=${result.attempts}, stream=${chatReq['stream'] == true})');
+    log.info(
+      'POST /v1/responses -> 200 (key=${result.key.masked}, '
+      'attempts=${result.attempts}, stream=${chatReq['stream'] == true})',
+    );
 
     if (chatReq['stream'] == true) {
       await _responsesStream(res, result, model, responseId, created);
     } else {
-      await _responsesNonStream(res, result, model, responseId, created, echoOpts);
+      await _responsesNonStream(
+        res,
+        result,
+        model,
+        responseId,
+        created,
+        echoOpts,
+      );
     }
   }
 
@@ -2965,15 +3435,20 @@ class ProxyServer {
 
       if (translator.upstreamError != null) {
         final e = translator.upstreamError!;
-        await writeEvents(translator.fail(
-            (e['body']['error']['message'] ?? 'Upstream error').toString()));
+        await writeEvents(
+          translator.fail(
+            (e['body']['error']['message'] ?? 'Upstream error').toString(),
+          ),
+        );
         failedRequests++;
         return;
       }
       await writeEvents(translator.finish());
       successRequests++;
     } on TimeoutException catch (_) {
-      await writeEvents(translator.fail('Response timeout - request timed out'));
+      await writeEvents(
+        translator.fail('Response timeout - request timed out'),
+      );
       failedRequests++;
     } catch (e) {
       await writeEvents(translator.fail('$e'));
@@ -3029,7 +3504,9 @@ class ProxyServer {
               'type': 'function',
               'function': {
                 'name': (event['toolName'] ?? '').toString(),
-                'arguments': rawInput is String ? rawInput : jsonEncode(rawInput ?? {}),
+                'arguments': rawInput is String
+                    ? rawInput
+                    : jsonEncode(rawInput ?? {}),
               },
             });
             break;
@@ -3050,8 +3527,13 @@ class ProxyServer {
       }, idle: nonStreamIdleTimeout);
     } on TimeoutException catch (_) {
       res.headers.set('Retry-After', '5');
-      await _responsesError(res, 429, 'rate_limit_error',
-          'Response timeout - request timed out', 5);
+      await _responsesError(
+        res,
+        429,
+        'rate_limit_error',
+        'Response timeout - request timed out',
+        5,
+      );
       failedRequests++;
       return;
     }
@@ -3071,24 +3553,44 @@ class ProxyServer {
     final incomplete = incompleteUpstreamDetail(sawFinish, finishReason);
     if (incomplete != null) {
       final err = incompleteUpstreamError(incomplete);
-      await _responsesError(res, err.status, 'upstream_error',
-          err.body['error']['message'] as String, err.retryAfter);
+      await _responsesError(
+        res,
+        err.status,
+        'upstream_error',
+        err.body['error']['message'] as String,
+        err.retryAfter,
+      );
       failedRequests++;
       return;
     }
     if (fullText.isEmpty &&
         thinkingText.isEmpty &&
         (toolCalls == null || toolCalls!.isEmpty)) {
-      await _responsesError(res, 429, 'rate_limit_error',
-          'Empty response from upstream (zero output tokens)', 10);
+      await _responsesError(
+        res,
+        429,
+        'rate_limit_error',
+        'Empty response from upstream (zero output tokens)',
+        10,
+      );
       failedRequests++;
       return;
     }
     echoOpts['finishReason'] = finishReason;
-    await _json(res, 200, buildResponsesObject(
-      responseId, model, created, fullText, thinkingText, toolCalls, usage,
-      opts: echoOpts,
-    ));
+    await _json(
+      res,
+      200,
+      buildResponsesObject(
+        responseId,
+        model,
+        created,
+        fullText,
+        thinkingText,
+        toolCalls,
+        usage,
+        opts: echoOpts,
+      ),
+    );
     successRequests++;
   }
 
@@ -3113,8 +3615,14 @@ class ProxyServer {
 
   void _cors(HttpRequest req, HttpResponse res) {
     res.headers.set('Access-Control-Allow-Origin', '*');
-    res.headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.headers.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, Accept');
+    res.headers.set(
+      'Access-Control-Allow-Methods',
+      'GET, POST, PUT, DELETE, OPTIONS',
+    );
+    res.headers.set(
+      'Access-Control-Allow-Headers',
+      'Authorization, Content-Type, Accept',
+    );
     res.headers.set('Access-Control-Expose-Headers', 'Retry-After');
   }
 
@@ -3138,5 +3646,11 @@ class ProxyServer {
       'modelSwitches': modelSwitches,
     },
     'keys': pool.stats(),
+    'freeModelLimited': limitedFreeModels.entries
+        .map((e) => {
+          'model': e.key,
+          'refreshAt': e.value.toIso8601String(),
+        })
+        .toList(),
   };
 }

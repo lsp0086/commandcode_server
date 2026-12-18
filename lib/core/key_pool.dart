@@ -1,9 +1,11 @@
 // Command Code Key 池:界面录入 `user_` 开头的 Key,按轮询 + 冷却调度。
 //
 // 冷却语义(参考 nim_server 的 Key 池,适配 CC 上游):
-//   - 429 限流 → 冷却(默认 60s,尊重上游 Retry-After,截断 5~120s);
+//   - 429 限流 → 按 CommandCode 长周期窗口冷却(普通 5 小时,weekly 7 天,
+//     month 30 天;调用方经 ccRateLimitCooldown 判定后传入,不再秒级截断);
 //   - 401/403 → 冷却 10 分钟(Key 可能失效);
 //   - 其余错误只计数,不冷却。
+//   界面提供「重置 429 记录」按钮(resetRateLimits)手动解除冷却。
 //
 // 重试决策(CC 上游特性)在上游客户端里做:池中只有 1 个 Key 时,
 // 429 直接失败(换无可换,重试只会再吃一次限流);多 Key 时换 Key 重试。
@@ -54,7 +56,7 @@ class KeyInfo extends KeyInfoLike {
 }
 
 class KeyPool implements KeyPoolRef {
-  KeyPool({this.rateLimitCooldown = const Duration(seconds: 60)});
+  KeyPool({this.rateLimitCooldown = const Duration(hours: 5)});
 
   final Duration rateLimitCooldown;
   final List<KeyInfo> keys = [];
@@ -156,12 +158,19 @@ class KeyPool implements KeyPoolRef {
   @override
   void markRateLimited(KeyInfo k, {Duration? retryAfter}) {
     k.rateLimited++;
-    final cd = retryAfter ?? rateLimitCooldown;
-    if (cd > const Duration(seconds: 120)) {
-      k.blockedUntil = DateTime.now().add(const Duration(seconds: 120));
-    } else {
-      k.blockedUntil = DateTime.now().add(cd);
+    k.blockedUntil = DateTime.now().add(retryAfter ?? rateLimitCooldown);
+  }
+
+  /// 重置全部 Key 的 429 记录:解除冷却标记 + 429 计数清零。
+  /// 返回受影响(原先处于冷却或有过 429)的 Key 数。
+  int resetRateLimits() {
+    var n = 0;
+    for (final k in keys) {
+      if (k.blockedUntil != null || k.rateLimited > 0) n++;
+      k.blockedUntil = null;
+      k.rateLimited = 0;
     }
+    return n;
   }
 
   @override

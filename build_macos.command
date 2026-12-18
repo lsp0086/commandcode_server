@@ -16,6 +16,7 @@ BUILD_DIR_BASE="build/macos/Build/Products/Release"
 
 echo "==> [1/4] 清理 build 目录"
 rm -rf build
+rm -rf ./.dart_tool/flutter_build
 
 echo "==> [2/4] flutter build macos --release"
 flutter build macos --release

@@ -157,6 +157,43 @@ mapCcError(int ccStatus, String? ccBody) {
   );
 }
 
+/// 从错误体(下游映射后的 body / 上游原始 JSON)提取错误消息。
+String? errorMessageOf(Object? body) {
+  if (body is! Map) return null;
+  final err = body['error'];
+  return ((err is Map ? err['message'] : null) ?? body['message'])?.toString();
+}
+
+/// 从原始响应体字节提取错误消息(JSON 解析失败返回 null)。
+String? errorMessageFromBytes(List<int>? bytes) {
+  if (bytes == null || bytes.isEmpty) return null;
+  try {
+    return errorMessageOf(jsonDecode(utf8.decode(bytes, allowMalformed: true)));
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 429 消息是否为 CommandCode 的「limits」用量限制(free 模型配额用尽)。
+/// 口径:消息(不区分大小写)含 limit / limits 字样。
+bool isLimitsMessage(String? message) {
+  return (message ?? '').toLowerCase().contains('limit');
+}
+
+/// CommandCode 的限流是长周期窗口:普通限流最少按 5 小时记,周配额
+/// (消息带 weekly)按 7 天,月配额(消息带 month)按 30 天。秒级冷却
+/// 挡不住下一发 429,Key 冷却必须按窗口给足(界面可手动重置)。
+Duration ccRateLimitCooldown({String? message, Duration? retryAfter}) {
+  final msg = (message ?? '').toLowerCase();
+  final base = msg.contains('weekly')
+      ? const Duration(days: 7)
+      : msg.contains('month')
+          ? const Duration(days: 30)
+          : const Duration(hours: 5);
+  if (retryAfter != null && retryAfter > base) return retryAfter;
+  return base;
+}
+
 /// 上游「历史 assistant 消息缺 reasoning_content」校验错误。
 ///
 /// thinking 模型要求:请求历史里每条 assistant 消息都带回 reasoning_content,

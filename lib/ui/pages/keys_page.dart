@@ -98,8 +98,16 @@ class _KeysPageState extends State<KeysPage> {
             const SizedBox(height: AppTheme.s16),
             SectionCard(
               title: 'Key 池',
-              subtitle: '429 冷却(默认 60s,尊重 Retry-After)/ 401·403 冷却 10 分钟;'
-                  '仅 1 个 Key 时 429 直接失败',
+              subtitle: '429 按 CC 长周期窗口冷却(普通 5 小时;消息带 weekly 记 7 天、'
+                  'month 记 30 天)/ 401·403 冷却 10 分钟;仅 1 个 Key 时 429 直接失败',
+              trailing: TextButton.icon(
+                onPressed: c.pool.blockedCount > 0 ||
+                        c.pool.keys.any((k) => k.rateLimited > 0)
+                    ? c.resetRateLimits
+                    : null,
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('重置 429 记录'),
+              ),
               child: c.pool.keys.isEmpty
                   ? const EmptyState('还没有录入 Key — 在上方输入框粘贴 user_ 开头的 Key')
                   : Column(
@@ -137,7 +145,7 @@ class _KeyRow extends StatelessWidget {
     final blocked = info.isBlocked;
     final color = blocked ? AppTheme.warn : AppTheme.ok;
     final status = blocked
-        ? '冷却 ${info.cooldownSeconds}s'
+        ? '冷却 ${_formatCooldown(info.cooldownSeconds)}'
         : info.inFlight > 0
             ? '在途 ${info.inFlight}'
             : '空闲';
@@ -187,6 +195,21 @@ class _KeyRow extends StatelessWidget {
       ),
     );
   }
+}
+
+/// 冷却秒数 → 人类可读(5 小时级冷却用秒展示不直观)。
+String _formatCooldown(int seconds) {
+  if (seconds >= 3600) {
+    final h = seconds ~/ 3600;
+    final m = (seconds % 3600) ~/ 60;
+    return m > 0 ? '${h}h${m}m' : '${h}h';
+  }
+  if (seconds >= 60) {
+    final m = seconds ~/ 60;
+    final s = seconds % 60;
+    return s > 0 ? '${m}m${s}s' : '${m}m';
+  }
+  return '${seconds}s';
 }
 
 class _Counter extends StatelessWidget {

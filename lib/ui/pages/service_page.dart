@@ -24,6 +24,7 @@ class _ServicePageState extends State<ServicePage> {
   late final TextEditingController _perKey;
   late final TextEditingController _streamIdle;
   late final TextEditingController _nonStreamIdle;
+  late final TextEditingController _preResponseTimeout;
   late final TextEditingController _fingerprintSalt;
   late final TextEditingController _deviceProjectDir;
   late final TextEditingController _upstreamProxy;
@@ -42,6 +43,9 @@ class _ServicePageState extends State<ServicePage> {
     _perKey = TextEditingController(text: '${c.maxInFlightPerKey}');
     _streamIdle = TextEditingController(text: '${c.streamIdleSeconds}');
     _nonStreamIdle = TextEditingController(text: '${c.nonStreamIdleSeconds}');
+    _preResponseTimeout = TextEditingController(
+      text: '${c.preResponseTimeoutSeconds}',
+    );
     _fingerprintSalt = TextEditingController(text: c.fingerprintSalt);
     _deviceProjectDir = TextEditingController(text: c.deviceProjectDir);
     _upstreamProxy = TextEditingController(text: c.upstreamProxy);
@@ -58,6 +62,7 @@ class _ServicePageState extends State<ServicePage> {
     _perKey.dispose();
     _streamIdle.dispose();
     _nonStreamIdle.dispose();
+    _preResponseTimeout.dispose();
     _fingerprintSalt.dispose();
     _deviceProjectDir.dispose();
     _upstreamProxy.dispose();
@@ -77,6 +82,7 @@ class _ServicePageState extends State<ServicePage> {
       maxInFlightPerKey: _intOf(_perKey),
       streamIdleSeconds: _intOf(_streamIdle),
       nonStreamIdleSeconds: _intOf(_nonStreamIdle),
+      preResponseTimeoutSeconds: _intOf(_preResponseTimeout),
     );
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -260,6 +266,12 @@ class _ServicePageState extends State<ServicePage> {
                       _numField('流式静默阈值(秒)', _streamIdle, width: 160),
                       const SizedBox(width: AppTheme.s12),
                       _numField('非流式空闲超时(秒)', _nonStreamIdle, width: 180),
+                      const SizedBox(width: AppTheme.s12),
+                      _numField(
+                        '流式建连总时限(秒,0=不限)',
+                        _preResponseTimeout,
+                        width: 190,
+                      ),
                     ],
                   ),
                   const SizedBox(height: AppTheme.s12),

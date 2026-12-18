@@ -84,6 +84,9 @@ class AppController extends ChangeNotifier {
       maxConcurrentRequests: config.maxConcurrentRequests,
       streamIdleTimeout: Duration(seconds: config.streamIdleSeconds),
       nonStreamIdleTimeout: Duration(seconds: config.nonStreamIdleSeconds),
+      preResponseTimeout: config.preResponseTimeoutSeconds > 0
+          ? Duration(seconds: config.preResponseTimeoutSeconds)
+          : null,
       emptySystemPlaceholder: config.emptySystemPlaceholder,
       autoContinueStream: config.autoContinueStream,
       cliMode: config.cliMode,
@@ -239,6 +242,15 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 重置全部 Key 的 429 记录:解除冷却标记 + 429 计数清零,
+  /// 并清除 free 模型的 limits 标记(次日刷新探测随之停止)。
+  void resetRateLimits() {
+    final n = pool.resetRateLimits();
+    server?.clearFreeModelLimits();
+    log.info('已重置 $n 个 Key 的 429 记录(冷却解除、计数清零)');
+    notifyListeners();
+  }
+
   // ── 服务启停 ─────────────────────────────────────
 
   Future<void> startService() async {
@@ -281,6 +293,9 @@ class AppController extends ChangeNotifier {
     s.maxConcurrentRequests = config.maxConcurrentRequests;
     s.streamIdleTimeout = Duration(seconds: config.streamIdleSeconds);
     s.nonStreamIdleTimeout = Duration(seconds: config.nonStreamIdleSeconds);
+    s.preResponseTimeout = config.preResponseTimeoutSeconds > 0
+        ? Duration(seconds: config.preResponseTimeoutSeconds)
+        : null;
     s.emptySystemPlaceholder = config.emptySystemPlaceholder;
     s.autoContinueStream = config.autoContinueStream;
     s.cliMode = config.cliMode;
@@ -308,6 +323,7 @@ class AppController extends ChangeNotifier {
     int? maxInFlightPerKey,
     int? streamIdleSeconds,
     int? nonStreamIdleSeconds,
+    int? preResponseTimeoutSeconds,
     bool? autoRefreshModels,
     int? refreshIntervalSeconds,
     bool? emptySystemPlaceholder,
@@ -338,6 +354,9 @@ class AppController extends ChangeNotifier {
     if (streamIdleSeconds != null) config.streamIdleSeconds = streamIdleSeconds;
     if (nonStreamIdleSeconds != null) {
       config.nonStreamIdleSeconds = nonStreamIdleSeconds;
+    }
+    if (preResponseTimeoutSeconds != null) {
+      config.preResponseTimeoutSeconds = preResponseTimeoutSeconds;
     }
     if (autoRefreshModels != null) {
       config.autoRefreshModels = autoRefreshModels;

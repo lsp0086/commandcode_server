@@ -172,6 +172,23 @@ const lengthTruncatedTurn = [
   '{"type":"finish","finishReason":"length","totalUsage":{"inputTokens":8000,"outputTokens":16000}}',
 ];
 
+/// 零输出部分结束:模型把输出配额全部烧在隐藏思考上(长上下文免费模型的
+/// 典型故障),没有任何 text/tool 事件就以 finishReason=length 收尾。
+/// 对应线上「自动续流续跑未产出可用结果(finish=length/length hasOutput=false)」。
+const emptyLengthTurn = [
+  '{"type":"start"}',
+  '{"type":"start-step"}',
+  '{"type":"finish-step","finishReason":"length"}',
+  '{"type":"finish","finishReason":"length","totalUsage":{"inputTokens":193000,"outputTokens":16000}}',
+];
+
+/// 审计答非所问:既没说已完成也没说未完成(无法判定)。
+const auditUndecidedTurn = [
+  '{"type":"start"}',
+  '{"type":"text-delta","text":"信息不足,无法给出结论"}',
+  '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":80,"outputTokens":8}}',
+];
+
 /// 流内网关错误:上游已回 200、吐了部分内容后发 <504> 错误事件,无 finish。
 const error504Turn = [
   '{"type":"start"}',
@@ -652,6 +669,87 @@ void main() {
           reason: '被接管的 length finish 不应直接下发给客户端');
       expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
       expect(fake.seenBodies.last, contains('请继续执行'));
+    } finally {
+      await server.stop();
+      await fake.stop();
+    }
+  });
+
+  test('续跑零输出 length 收尾:预算内自动再续一次,不再一次失败就降级',
+      () async {
+    // 线上故障:长思考烧满输出配额,正文与续跑都以 finish=length 零输出收尾。
+    // 旧逻辑第一次续跑失败就放弃降级;现在零输出收尾(客户端没收到任何内容)
+    // 应在预算内自动再续一次,第二次换出工具调用即无缝拼接。
+    final fake = SequencedFakeCc([
+      emptyLengthTurn,
+      emptyLengthTurn,
+      toolCallTurn,
+    ]);
+    await fake.start();
+    final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
+    final server = await startProxy(fake, pool); // autoContinueStream: false
+    try {
+      final sse = await chatStream(
+        server,
+        bodyWith([
+          {'role': 'user', 'content': '继续推进任务'},
+        ]),
+      );
+      expect(fake.generateCount, 3, reason: '1 次正文 + 2 次续跑(零输出重试)');
+      expect(sse, contains('"tool_calls"'));
+      expect(sse, contains('"finish_reason":"tool_calls"'));
+      expect(sse, isNot(contains('"finish_reason":"length"')),
+          reason: '零输出 length finish 不应下发给客户端');
+      expect(sse, isNot(contains('Empty response from upstream')),
+          reason: '预算内重试成功,不应抛原始错误');
+      expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
+      expect(
+        fake.seenBodies.where((b) => b.contains('请继续执行')).length,
+        2,
+        reason: '两次续跑都应带继续执行提示',
+      );
+    } finally {
+      await server.stop();
+      await fake.stop();
+    }
+  });
+
+  test('零输出 length + 审计全部无法判定:降级假审批,不再抛原始错误',
+      () async {
+    // 线上故障:续跑预算耗尽 + 审计三轮都无法判定(零输出无内容可审计),
+    // 旧逻辑给 IDE 抛「Empty response from upstream」裸错误把任务打死;
+    // 现在应降级为 AskUserQuestion 假审批,扣留的 length finish 块被改写
+    // 成 tool_calls(保留 usage),让用户决定继续与否。
+    final fake = SequencedFakeCc([
+      emptyLengthTurn,
+      emptyLengthTurn,
+      emptyLengthTurn,
+      auditUndecidedTurn,
+      auditUndecidedTurn,
+      auditUndecidedTurn,
+    ]);
+    await fake.start();
+    final pool = KeyPool()..add(KeyInfo('user_e2e_key'));
+    final server =
+        await startProxy(fake, pool, autoContinueStream: true);
+    try {
+      final sse = await chatStream(
+        server,
+        bodyWithAsk([
+          {'role': 'user', 'content': '继续推进任务'},
+        ]),
+      );
+      expect(
+        fake.generateCount,
+        6,
+        reason: '1 次正文 + 2 次续跑(零输出重试) + 3 轮审计',
+      );
+      expect(sse, contains('AskUserQuestion'));
+      expect(sse, contains('"finish_reason":"tool_calls"'));
+      expect(sse, isNot(contains('"finish_reason":"length"')),
+          reason: '扣留的 length finish 应被改写成 tool_calls');
+      expect(sse, isNot(contains('Empty response from upstream')));
+      expect(RegExp(r'data: \[DONE\]').allMatches(sse).length, 1);
     } finally {
       await server.stop();
       await fake.stop();
