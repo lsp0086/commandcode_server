@@ -180,19 +180,166 @@ bool isLimitsMessage(String? message) {
   return (message ?? '').toLowerCase().contains('limit');
 }
 
-/// CommandCode 的限流是长周期窗口:普通限流最少按 5 小时记,周配额
-/// (消息带 weekly)按 7 天,月配额(消息带 month)按 30 天。秒级冷却
-/// 挡不住下一发 429,Key 冷却必须按窗口给足(界面可手动重置)。
-Duration ccRateLimitCooldown({String? message, Duration? retryAfter}) {
+/// CommandCode 的限流窗口只有三种,与 `GET /v1/billing/credits` 的
+/// `windowLimits` 完全对应:**fiveHour(5 小时 / 上限 $3)、weekly(周 / $6)、
+/// daily(免费模型日配额)**。**没有月度窗口**——每月额度过期是用
+/// `monthlyCredits` 余额扣到零后回 400 insufficient credits,不是 429。
+///
+/// 所以冷却上限就是 [weekly] 的 7 天;任何「30 天 / 月配额」推断都是错的。
+enum CcRateLimitWindow { fiveHour, daily, weekly }
+
+/// 各窗口的默认冷却(拿不到 reset 时间时用)。整体冷却另有 7 天硬上限
+/// (见 [ccRateLimitMaxCooldown]),所以任何窗口都不会把 Key 关到「月」级。
+Duration ccRateLimitWindowDefault(CcRateLimitWindow w) => switch (w) {
+  CcRateLimitWindow.fiveHour => const Duration(hours: 5),
+  CcRateLimitWindow.daily => const Duration(hours: 24),
+  CcRateLimitWindow.weekly => const Duration(days: 7),
+};
+
+/// 429 冷却的绝对上限:CC 最长窗口就是 weekly 的 7 天。
+const Duration ccRateLimitMaxCooldown = Duration(days: 7);
+
+String ccRateLimitWindowLabel(CcRateLimitWindow w) => switch (w) {
+  CcRateLimitWindow.fiveHour => '5-hour',
+  CcRateLimitWindow.daily => 'daily',
+  CcRateLimitWindow.weekly => 'weekly',
+};
+
+/// 解析 429 的窗口与冷却。
+///
+/// 优先读上游的结构化字段(与官方 CLI 的 parseWindowLimitError 同口径):
+///   `{"error":{"code":"RATE_LIMITED","message":"...",
+///     "rateLimit":{"window":"fiveHour|weekly|daily","reset":<unix 秒>}}}`
+/// 结构化字段缺失时才退回消息文案,且**只认 weekly / daily**,其余一律按
+/// 5 小时窗口——绝不按 “month” 之类的字面推断 30 天(历史 bug:消息里出现
+/// ``monthly credits`` 这种文案会被误判成 30 天冷却,把好 Key 关了一整月)。
+///
+/// [retryAfter] 比窗口默认值更长时以它为准(说明这波限流比默认窗口更久),
+/// 但任何情况下都不超过 7 天硬上限。
+({
+  CcRateLimitWindow window,
+  Duration cooldown,
+  DateTime? resetAt,
+})
+ccRateLimitOf({
+  String? message,
+  Map<String, dynamic>? body,
+  Duration? retryAfter,
+  DateTime? now,
+}) {
+  final at = now ?? DateTime.now();
   final msg = (message ?? '').toLowerCase();
-  final base = msg.contains('weekly')
-      ? const Duration(days: 7)
-      : msg.contains('month')
-          ? const Duration(days: 30)
-          : const Duration(hours: 5);
-  if (retryAfter != null && retryAfter > base) return retryAfter;
-  return base;
+
+  final rateLimit = _rateLimitMapOf(body);
+  final window =
+      _windowOfLabel(rateLimit?['window']) ??
+      (msg.contains('weekly')
+          ? CcRateLimitWindow.weekly
+          : msg.contains('daily')
+              ? CcRateLimitWindow.daily
+              : CcRateLimitWindow.fiveHour);
+
+  final cap = ccRateLimitWindowDefault(window);
+  Duration cooldown = cap;
+
+  final resetAt = _resetAtOf(rateLimit?['reset'], msg);
+  if (resetAt != null) {
+    final untilReset = resetAt.difference(at);
+    if (untilReset > Duration.zero) cooldown = untilReset;
+  }
+  // 上游 Retry-After 更长时以它为准(说明这波限流比默认窗口还久),
+  // 但绝不超过 7 天硬上限。
+  if (retryAfter != null && retryAfter > cooldown) cooldown = retryAfter;
+  if (cooldown < const Duration(minutes: 1)) {
+    cooldown = const Duration(minutes: 1);
+  }
+  if (cooldown > ccRateLimitMaxCooldown) cooldown = ccRateLimitMaxCooldown;
+
+  return (window: window, cooldown: cooldown, resetAt: resetAt);
 }
+
+/// 兼容旧调用点的简化入口(只关心冷却时长)。
+Duration ccRateLimitCooldown({
+  String? message,
+  Duration? retryAfter,
+  Map<String, dynamic>? body,
+}) {
+  return ccRateLimitOf(
+    message: message,
+    body: body,
+    retryAfter: retryAfter,
+  ).cooldown;
+}
+
+Map<String, dynamic>? _rateLimitMapOf(Map<String, dynamic>? body) {
+  if (body == null) return null;
+  final err = body['error'];
+  final fromErr = err is Map ? err['rateLimit'] : null;
+  final direct = body['rateLimit'];
+  final m = fromErr ?? direct;
+  return m is Map ? Map<String, dynamic>.from(m) : null;
+}
+
+CcRateLimitWindow? _windowOfLabel(Object? label) {
+  switch ((label ?? '').toString().toLowerCase()) {
+    case 'fivehour':
+    case 'five_hour':
+    case '5-hour':
+    case '5h':
+      return CcRateLimitWindow.fiveHour;
+    case 'daily':
+      return CcRateLimitWindow.daily;
+    case 'weekly':
+    case 'week':
+      return CcRateLimitWindow.weekly;
+  }
+  return null;
+}
+
+/// reset:上游给 unix 秒(`rateLimit.reset`),或消息里的
+/// ``resets at 2026-12-30T11:16:02.000Z``。
+DateTime? _resetAtOf(Object? rawReset, String msg) {
+  if (rawReset is num) {
+    final v = rawReset.toDouble();
+    if (v > 0) {
+      // 10 位是秒,13 位是毫秒
+      final ms = v > 1e12 ? v.round() : (v * 1000).round();
+      return DateTime.fromMillisecondsSinceEpoch(ms);
+    }
+  }
+  final m = RegExp(
+    r'resets? at (\d{4}-\d{2}-\d{2}T[\d:.]+Z)',
+    caseSensitive: false,
+  ).firstMatch(msg);
+  final iso = m?.group(1);
+  return iso == null ? null : DateTime.tryParse(iso)?.toLocal();
+}
+
+/// 上游用 400 表达的三类「Key 级」错误(官方 CLI 的 classifySubmitError
+/// 同样把它们从普通校验错误里摘出来,归为 terminal):
+///
+///   · `Insufficient credits` —— 该 Key 账户额度不足以跑这个模型;
+///   · `Premium credits exhausted` —— 高级额度用尽;
+///   · `Model not in plan: X` —— 该 Key 的套餐不含这个模型。
+///
+/// 共同点:同一 Key 重试必然复现,只有换 Key 才可能成功;所以既不能像
+/// 普通 4xx 那样原样当「请求错」重试到耗尽,也不能把 Key 当无过错放过。
+enum CcKeyLevelError { insufficientCredits, premiumCreditsExhausted, modelNotInPlan }
+
+CcKeyLevelError? ccKeyLevelErrorOf(String? message) {
+  final msg = (message ?? '').toLowerCase();
+  if (msg.contains('insufficient credits')) return CcKeyLevelError.insufficientCredits;
+  if (msg.contains('premium credits exhausted')) {
+    return CcKeyLevelError.premiumCreditsExhausted;
+  }
+  if (msg.contains('model not in plan')) return CcKeyLevelError.modelNotInPlan;
+  return null;
+}
+
+/// 额度类 Key 级错误(不含 model-not-in-plan:那是套餐缺模型,不是没钱)。
+bool isCreditsError(CcKeyLevelError? e) =>
+    e == CcKeyLevelError.insufficientCredits ||
+    e == CcKeyLevelError.premiumCreditsExhausted;
 
 /// 上游「历史 assistant 消息缺 reasoning_content」校验错误。
 ///

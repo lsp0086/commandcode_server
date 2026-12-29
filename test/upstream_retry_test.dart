@@ -29,6 +29,9 @@ class FakeCcUpstream {
   /// 按 Authorization 头区分的状态码(优先级高于全局)。
   final Map<String, int> perKeyStatus;
 
+  /// 非 200 时返回的错误体(默认按 429 / 其它状态给一条通用文案)。
+  String? errorBody;
+
   late final HttpServer server;
   int requests = 0;
   final List<String> paths = [];
@@ -64,9 +67,12 @@ class FakeCcUpstream {
     if (s != null && s != 200) {
       res.statusCode = s;
       res.headers.contentType = ContentType.json;
-      res.write(s == 429
-          ? '{"error":{"message":"rate limited","code":"USAGE_EXCEEDED"}}'
-          : '{"error":{"message":"upstream unavailable"}}');
+      res.write(
+        errorBody ??
+            (s == 429
+                ? '{"error":{"message":"rate limited","code":"USAGE_EXCEEDED"}}'
+                : '{"error":{"message":"upstream unavailable"}}'),
+      );
       await res.close();
       return;
     }
@@ -233,8 +239,10 @@ void main() {
     expect(a.cooldownSeconds, greaterThan(540));
   });
 
-  test('其余 4xx(400)同样重试到耗尽,Key 不冷却', () async {
+  test('请求级 4xx(400)快速失败,不再跑满重试次数', () async {
     fake.status = 400;
+    fake.errorBody = '{"success":false,"error":{"code":"BAD_REQUEST",'
+        '"status":400,"message":"Invalid request error: expected string"}}';
     final pool = KeyPool();
     final k = KeyInfo('user_400_key');
     pool.add(k);
@@ -245,9 +253,76 @@ void main() {
       sessionId: 'sess-uuid-0000-0000-000000000006',
     );
     expect(result.status, 400);
-    expect(result.attempts, 3);
+    expect(result.attempts, 1, reason: '请求级 400 换 Key 也复现,必须立即失败');
+    expect(fake.generateCount, 1);
     expect(k.isBlocked, false, reason: '400 不是 Key 的过错,不冷却');
-    expect(k.ok, 3, reason: '400 计数为 ok(不计错)');
+    expect(k.ok, 1, reason: '400 计数为 ok(不计错)');
+  });
+
+  test('额度类 400(insufficient credits):换 Key 继续,好 Key 直接成功', () async {
+    fake.perKeyStatus['Bearer user_broke_a'] = 400;
+    fake.errorBody = '{"success":false,"error":{"code":"BAD_REQUEST",'
+        '"status":400,"message":"You have insufficient credits to make this request."}}';
+    final pool = KeyPool();
+    final broke = KeyInfo('user_broke_a');
+    final rich = KeyInfo('user_rich_b');
+    pool.add(broke);
+    pool.add(rich);
+    final u = makeUpstream(fake, pool, maxAttempts: 4);
+
+    final result = await u.forwardGenerate(
+      ccBody: simpleEnvelope(),
+      sessionId: 'sess-uuid-0000-0000-000000000009',
+    );
+    expect(result.ok, true, reason: '换到有额度的 Key 应成功');
+    expect(result.attempts, 2);
+    expect(broke.creditsExhausted, 1);
+    expect(broke.isBlocked, true, reason: '额度耗尽的 Key 应进入冷却');
+    expect(broke.blockedReason, '额度不足');
+  });
+
+  test('额度类 400 且池里没有可用 Key:立即失败,不打满重试', () async {
+    fake.status = 400;
+    fake.errorBody = '{"success":false,"error":{"code":"BAD_REQUEST",'
+        '"status":400,"message":"You have insufficient credits to make this request."}}';
+    final pool = KeyPool();
+    final k = KeyInfo('user_broke_only');
+    pool.add(k);
+    final u = makeUpstream(fake, pool, maxAttempts: 5);
+
+    final result = await u.forwardGenerate(
+      ccBody: simpleEnvelope(),
+      sessionId: 'sess-uuid-0000-0000-000000000010',
+    );
+    expect(result.status, 400);
+    expect(result.attempts, 1, reason: '没有别的 Key 可换,不该再空转');
+    expect(fake.generateCount, 1);
+    expect(utf8.decode(result.bodyBytes!), contains('insufficient credits'));
+    expect(k.creditsExhausted, 1);
+  });
+
+  test('429 结构化窗口:weekly + reset 决定冷却,不会变成 30 天', () async {
+    fake.status = 429;
+    final reset = DateTime.now().add(const Duration(hours: 3)).millisecondsSinceEpoch ~/ 1000;
+    fake.errorBody = '{"success":false,"error":{"code":"RATE_LIMITED",'
+        '"status":429,"message":"usage limit for your plan reached",'
+        '"rateLimit":{"window":"weekly","reset":$reset}}}';
+    final pool = KeyPool();
+    final k = KeyInfo('user_429_weekly');
+    pool.add(k);
+    final u = makeUpstream(fake, pool, maxAttempts: 3);
+
+    final result = await u.forwardGenerate(
+      ccBody: simpleEnvelope(),
+      sessionId: 'sess-uuid-0000-0000-000000000011',
+    );
+    expect(result.status, 429);
+    // reset 还有 3 小时 → 冷却 ≈3h,而不是 weekly 默认 7 天,更不是 30 天
+    expect(k.cooldownSeconds, inInclusiveRange(2 * 3600, 3 * 3600 + 5));
+    expect(k.blockedReason, contains('429 weekly'));
+    // 付费模型的 429 不该连带挡住免费模型
+    expect(k.isBlockedFor(freeModel: false), isTrue);
+    expect(k.isBlockedFor(freeModel: true), isFalse);
   });
 
   test('5xx 重试后耗尽', () async {

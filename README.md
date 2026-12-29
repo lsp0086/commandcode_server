@@ -9,9 +9,11 @@ Command Code 本地代理服务(Flutter 桌面应用,macOS / Windows / Linux)—
 - **协议完整复刻 Node 版**:OpenAI Chat Completions + Anthropic Messages +
   OpenAI Responses(Codex 等),流式/非流式、工具调用、多模态图片输入、
   reasoning_effort、CC 9 键信封、设备指纹派生、lifecycle/session、版本漂移告警。
-- **Key 池自动轮换重试**(参考 `nim_server` 的重试逻辑):非 2xx 全部重试到耗尽;
-  **池中只有 1 个 Key 时 429 直接失败**(换无可换,重试只会再吃一次限流);
-  多 Key 时 429 强制换 Key 重试,401/403 冷却 10 分钟,5xx/超时/网络错误换 Key 重试。
+- **Key 池自动轮换重试**(参考 `nim_server` 的重试逻辑):5xx / 超时 / 网络错误换 Key
+  重试到耗尽;**池中只有 1 个 Key 时 429 直接失败**(换无可换,重试只会再吃一次限流);
+  多 Key 时 429 强制换 Key 重试(冷却按 CC 的 5 小时 / daily / weekly 窗口,最长 7 天,
+  **只挡付费模型**);401/403 冷却 10 分钟;额度类 400(insufficient credits 等)
+  冷却 30 分钟并换 Key;请求级 4xx 直接失败,不再空转重试。
 - **可视化**:服务 / 密钥 / 模型 / 日志四个页签;肉眼可见的 Key 输入框、
   模型拉取、Switch 模型切换(一个别名两个目标,拨动即切换)、别名表、
   每 Key 的状态与冷却倒计时、运行统计、实时日志。
@@ -78,10 +80,11 @@ curl http://127.0.0.1:8001/v1/chat/completions \
 |---|---|
 | 2xx | 流式透传给客户端 |
 | **429,池中 1 个 Key** | **直接失败**(429 + 上游错误体透传),不重试 |
-| 429,多 Key | 标记冷却(尊重 Retry-After,截断 5~120s),**强制换 Key** 重试 |
-| 401/403 | 冷却 10 分钟,按设置换 Key 重试 |
+| 429,多 Key | 标记冷却并**强制换 Key** 重试。冷却取上游 `error.rateLimit.window` + `.reset`(5 小时 / daily / weekly,最长 7 天),缺失时按文案只认 weekly/daily,其余回 5 小时;**冷却只挡付费模型,免费模型照用** |
+| 401/403 | 冷却 10 分钟(整个 Key 停用),按设置换 Key 重试 |
+| 400 额度/套餐类 | `insufficient credits` / `Premium credits exhausted` / `Model not in plan` → 冷却 30 分钟并换 Key;池里没有可用 Key 时立即失败 |
+| 其余 4xx(400/404/422) | **立即失败**(请求本身有问题,换 Key 一定复现),不冷却、不打满重试 |
 | 5xx / 超时 / 网络错误 | 按设置换 Key 重试 |
-| 其余 4xx(400/404/422) | 同样重试到耗尽(Key 本身无过错仅计数) |
 
 ## 反检测(与 Node 版逐字段对齐)
 

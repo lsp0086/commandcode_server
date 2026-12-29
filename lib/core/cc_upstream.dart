@@ -60,9 +60,13 @@ typedef AttemptLogger = void Function(int attempt, int maxAttempts, String messa
 /// 重试策略(参考 nim_server,适配 CC):
 ///   · 429 限流:标记 Key 冷却,多 Key 时**始终强制换 Key 重试**;
 ///     **池中只有 1 个 Key 时直接失败**(换无可换,重试只会再吃一次限流);
+///   · 400 额度/套餐类(insufficient credits / premium credits exhausted /
+///     Model not in plan):同一 Key 重试必复现,标记该 Key 冷却并**立即换
+///     Key**;池里没有可用 Key 时直接失败,不烧重试次数;
 ///   · 401/403:冷却 10 分钟,按 switchKeyOnRetry 换 Key 重试;
 ///   · 5xx / 超时 / 网络错误:换 Key 重试(默认换);
-///   · 其余 4xx(如 400/404):同样重试到耗尽(Key 本身无过错仅计数);
+///   · 其余 4xx(参数校验错等):请求本身有问题,换 Key 也一样,**直接失败**
+///     并把上游 body 透给客户端;
 ///   · 2xx:一律流式透传(CC 上游即使非 SSE 请求也返回 NDJSON 流)。
 class CcUpstream {
   CcUpstream({
@@ -150,6 +154,13 @@ class CcUpstream {
     // 信封重排:threadId 只在 sessionId 是合法 UUID 时插入(CLI 的 toWireThreadId)
     final body = _reorderEnvelope(ccBody, sessionId);
 
+    // 免费模型口径:额度耗尽 / 付费窗口限流只挡付费模型,免费模型不扣
+    // credits、走自己的日额度,同一把 Key 仍然可用 —— 取 Key 与「还有没有
+    // 别的 Key」都按这个口径判断。
+    final reqModel =
+        ((body['params'] as Map?)?['model'] ?? '').toString();
+    final isFreeModel = CcFreeCatalog.isFree(reqModel);
+
     for (var attempt = 1; attempt <= limit; attempt++) {
       // 客户端已断开 / 建连总时限到点:不再烧剩余尝试,尽快交还调用方收尾。
       if (shouldAbort?.call() ?? false) {
@@ -163,7 +174,12 @@ class CcUpstream {
         );
       }
       attempts = attempt;
-      final key = holding ? heldKey! : pool.acquire(maxInFlightPerKey: maxInFlightPerKey);
+      final key = holding
+          ? heldKey!
+          : pool.acquire(
+              maxInFlightPerKey: maxInFlightPerKey,
+              forFreeModel: isFreeModel,
+            );
       if (key == null) {
         return UpstreamResult.error(
           attempts,
@@ -212,24 +228,35 @@ class CcUpstream {
         if (res.statusCode == 429) {
           // 限流 Key 必须轮换(429 无视 switchKeyOnRetry 设置);
           // 但池中只有 1 个 Key 时换无可换 —— 直接失败,把上游 429 透给下游。
-          // CC 限流是长周期窗口:按错误消息判定冷却(普通 5h / weekly 7d /
-          // month 30d),Retry-After 头部只在更长时生效。
+          // CC 限流只有 5 小时 / daily / weekly 三种窗口(见 ccRateLimitOf),
+          // 冷却按上游 rateLimit.window + reset 判定,最长 7 天。
+          final rl = ccRateLimitOf(
+            message: errorMessageFromBytes(lastErrorBody),
+            body: _jsonBodyOf(lastErrorBody),
+            retryAfter: _retryAfter(res),
+          );
+          // 作用域:免费模型的日额度只挡免费模型;付费模型的窗口(5 小时 /
+          // 周消费上限)只挡付费模型 —— 免费模型不花 credits。
+          final scope = keyBlockScopeFor(
+            freeModel: isFreeModel,
+            dailyWindow: rl.window == CcRateLimitWindow.daily,
+          );
           if (markRateLimitedOn429) {
             pool.markRateLimited(
               key,
-              retryAfter: ccRateLimitCooldown(
-                message: errorMessageFromBytes(lastErrorBody),
-                retryAfter: _retryAfter(res),
-              ),
+              retryAfter: rl.cooldown,
+              window: ccRateLimitWindowLabel(rl.window),
+              scope: scope,
             );
           }
-          lastError = '429 限流';
+          lastError = '429 限流(${ccRateLimitWindowLabel(rl.window)} 窗口,'
+              '冷却 ${_humanDuration(rl.cooldown)})';
           if (pool.isSingleKey) {
-            onAttempt?.call(attempt, limit, '429 限流,Key 池仅 1 个 Key,直接失败 (${key.masked})');
+            onAttempt?.call(attempt, limit, '$lastError,Key 池仅 1 个 Key,直接失败 (${key.masked})');
             dropHeld();
             return UpstreamResult.error(attempts, res.statusCode, lastErrorBody, key, headers: res.headers);
           }
-          lastError = '429 限流,换 Key 重试';
+          lastError = '$lastError,换 Key 重试';
           dropHeld();
         } else if (res.statusCode == 401 || res.statusCode == 403) {
           pool.markAuthError(key);
@@ -240,10 +267,53 @@ class CcUpstream {
           lastError = '上游 ${res.statusCode},$_switchMsg';
           if (switchKeyOnRetry) dropHeld();
         } else {
-          // 其余非 2xx(如 400/404):同样重试,Key 本身无过错仅计数
-          pool.markOk(key);
-          lastError = '上游 ${res.statusCode},$_switchMsg';
-          if (switchKeyOnRetry) dropHeld();
+          // 4xx:先看是不是「Key 级」错误(额度 / 套餐),那换 Key 才有意义;
+          // 其余 4xx 是请求本身的错,换 Key 一定复现 —— 直接失败,不烧重试。
+          final message = errorMessageFromBytes(lastErrorBody);
+          final keyLevel = ccKeyLevelErrorOf(message);
+          if (keyLevel != null) {
+            pool.markCreditsExhausted(
+              key,
+              reason: switch (keyLevel) {
+                CcKeyLevelError.insufficientCredits => '额度不足',
+                CcKeyLevelError.premiumCreditsExhausted => '高级额度用尽',
+                CcKeyLevelError.modelNotInPlan => '套餐不含该模型',
+              },
+            );
+            lastError = '${res.statusCode} Key 级错误(${message ?? '?'}),换 Key 重试';
+            dropHeld();
+            // 池里已经没有可用 Key:再试也是同一个结果,立即把上游 4xx 交还。
+            if (pool.availableFor(freeModel: isFreeModel) == 0) {
+              onAttempt?.call(
+                attempt,
+                limit,
+                '${res.statusCode} Key 池无可用 Key,直接失败 (${key.masked})',
+              );
+              return UpstreamResult.error(
+                attempts,
+                res.statusCode,
+                lastErrorBody,
+                key,
+                headers: res.headers,
+              );
+            }
+          } else {
+            // 请求级错误:确定性复现,立即失败(以前会白跑满 maxAttempts)。
+            pool.markOk(key);
+            onAttempt?.call(
+              attempt,
+              limit,
+              '上游 ${res.statusCode}(请求级错误,不重试) (${key.masked})',
+            );
+            dropHeld();
+            return UpstreamResult.error(
+              attempts,
+              res.statusCode,
+              lastErrorBody,
+              key,
+              headers: res.headers,
+            );
+          }
         }
         onAttempt?.call(attempt, limit, '$lastError (${key.masked})');
       } on TimeoutException catch (_) {
@@ -341,6 +411,30 @@ class CcUpstream {
     final s = int.tryParse(v.trim());
     if (s == null || s <= 0) return null;
     return Duration(seconds: s);
+  }
+
+  /// 错误体字节 → Map(取 429 的 rateLimit 结构化字段用;解析失败返回 null)。
+  static Map<String, dynamic>? _jsonBodyOf(List<int>? bytes) {
+    if (bytes == null || bytes.isEmpty) return null;
+    try {
+      final v = jsonDecode(utf8.decode(bytes, allowMalformed: true));
+      return v is Map ? Map<String, dynamic>.from(v) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 冷却时长的人类可读形式(写进日志,便于事后核对窗口判定)。
+  static String _humanDuration(Duration d) {
+    if (d.inDays >= 1) {
+      final h = d.inHours % 24;
+      return h > 0 ? '${d.inDays}d${h}h' : '${d.inDays}d';
+    }
+    if (d.inHours >= 1) {
+      final m = d.inMinutes % 60;
+      return m > 0 ? '${d.inHours}h${m}m' : '${d.inHours}h';
+    }
+    return '${d.inMinutes}m';
   }
 
 
@@ -504,13 +598,23 @@ class CcUpstream {
 
 /// CcUpstream 依赖的最小 KeyPool 接口。
 abstract class KeyPoolRef {
-  KeyInfo? acquire({int maxInFlightPerKey});
+  KeyInfo? acquire({int maxInFlightPerKey, bool forFreeModel});
   void release(KeyInfo key);
   void markOk(KeyInfo key);
-  void markRateLimited(KeyInfo key, {Duration? retryAfter});
+  void markRateLimited(
+    KeyInfo key, {
+    Duration? retryAfter,
+    String? window,
+    KeyBlockScope scope,
+  });
+  void markCreditsExhausted(KeyInfo key, {Duration? retryAfter, String reason});
   void markAuthError(KeyInfo key);
   void markError(KeyInfo key);
   bool get isSingleKey;
+
+  /// 未处于冷却、可立刻用于该类型模型的 Key 数量(额度类 400 后判断
+  /// 「还有没有别的 Key 可换」用)。
+  int availableFor({required bool freeModel});
 }
 
 class _KeyState {

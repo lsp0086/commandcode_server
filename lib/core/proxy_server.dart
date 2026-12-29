@@ -343,7 +343,8 @@ class ProxyServer {
   void _markLimitedFreeFromResult(dynamic params, UpstreamResult r) {
     if (r.status != 429 || params is! Map) return;
     if (!isLimitsMessage(errorMessageFromBytes(r.bodyBytes))) return;
-    if (pool.keys.any((k) => !k.isBlocked)) return;
+    final isFree = CcFreeCatalog.isFree((params['model'] ?? '').toString());
+    if (pool.keys.any((k) => !k.isBlockedFor(freeModel: isFree))) return;
     _markFreeModelLimited(
       (params['model'] ?? '').toString(),
       '上游 429 limits,Key 池已用尽',
@@ -1436,8 +1437,11 @@ class ProxyServer {
           pool.markRateLimited(
             currentKey,
             retryAfter: ccRateLimitCooldown(message: errorMessage),
+            scope: keyBlockScopeFor(freeModel: isFree),
           );
-          if (pool.keys.any((k) => !k.isBlocked && k != currentKey)) {
+          if (pool.keys.any(
+            (k) => k != currentKey && !k.isBlockedFor(freeModel: isFree),
+          )) {
             log.warn(
               '流内 429 limits:Key ${currentKey.masked} 已附带冷却标记,'
               '换 Key 重试 $currentModel',
@@ -1488,9 +1492,12 @@ class ProxyServer {
           pool.markRateLimited(
             currentKey,
             retryAfter: ccRateLimitCooldown(message: errorMessage),
+            scope: keyBlockScopeFor(freeModel: isFree),
           );
         }
-        if (pool.keys.any((k) => !k.isBlocked && k != currentKey)) {
+        if (pool.keys.any(
+          (k) => k != currentKey && !k.isBlockedFor(freeModel: isFree),
+        )) {
           log.warn('流内 429:Key ${currentKey.masked} 限流冷却,换 Key 重发');
           final retry = await upstream.forwardGenerate(
             ccBody: ccBody,

@@ -98,8 +98,10 @@ class _KeysPageState extends State<KeysPage> {
             const SizedBox(height: AppTheme.s16),
             SectionCard(
               title: 'Key 池',
-              subtitle: '429 按 CC 长周期窗口冷却(普通 5 小时;消息带 weekly 记 7 天、'
-                  'month 记 30 天)/ 401·403 冷却 10 分钟;仅 1 个 Key 时 429 直接失败',
+              subtitle: '429 按 CC 窗口冷却(5 小时 / daily 1 天 / weekly 7 天,'
+                  '优先取上游 rateLimit.reset,最长 7 天;只挡付费模型,不牵连免费模型)'
+                  '/ 401·403 冷却 10 分钟 / 额度类 400 冷却 30 分钟;'
+                  '仅 1 个 Key 时 429 直接失败',
               trailing: TextButton.icon(
                 onPressed: c.pool.blockedCount > 0 ||
                         c.pool.keys.any((k) => k.rateLimited > 0)

@@ -893,7 +893,8 @@ void main() {
     expect(text, isNot(contains('rate_limit_error')));
     expect(fake429.generateCount, 2, reason: '首次流内 429 + 换 Key 重发');
     expect(keyA.rateLimited, 1);
-    expect(keyA.isBlocked, true);
+    expect(keyA.isBlocked, true, reason: '付费窗口 429 冷却这把 Key 的付费侧');
+    expect(keyA.isBlockedFor(freeModel: true), false, reason: '付费冷却不影响免费模型');
     expect(keyB.ok, 1);
   });
 
@@ -1269,7 +1270,9 @@ void main() {
     // 撞 limits 429 的 Key 都按 Key 附带了冷却标记
     expect(keyA.rateLimited, 1, reason: '第 1 个撞 limits 429 的 Key 已标记');
     expect(keyB.rateLimited, 1, reason: '第 2 个撞 limits 429 的 Key 已标记');
-    expect(keyB.isBlocked, true);
+    // 免费模型的日额度 429 只挡免费模型,不牵连付费 credits
+    expect(keyB.isBlockedFor(freeModel: true), true);
+    expect(keyB.isBlocked, false, reason: '免费额度受限不该停掉付费模型');
     // Key 池用尽后模型才被标记(次日 00:00 刷新)
     expect(
       s.limitedFreeModels.containsKey('meta/model-a:free'),
@@ -1332,7 +1335,8 @@ void main() {
     expect(fake429.generateCount, 2, reason: '首个 Key 429 → 换 Key 重试同一模型');
     // 撞 limits 的 Key 按 Key 附带冷却标记;换 Key 成功的 Key 不受影响
     expect(keyA.rateLimited, 1);
-    expect(keyA.isBlocked, true);
+    expect(keyA.isBlockedFor(freeModel: true), true);
+    expect(keyA.isBlocked, false, reason: '免费额度受限不该停掉付费模型');
     expect(keyB.ok, 1);
     expect(keyB.isBlocked, false);
     // 换 Key 即恢复:模型不标记、别名不切换
@@ -1458,7 +1462,8 @@ void main() {
     // 首次 + 换一次 Key,之后无 Key 可换即停
     expect(fake429.generateCount, 2);
     expect(keyA.rateLimited, 1);
-    expect(keyA.isBlocked, true);
+    expect(keyA.isBlocked, true, reason: '付费窗口 429 冷却这把 Key 的付费侧');
+    expect(keyA.isBlockedFor(freeModel: true), false, reason: '付费冷却不影响免费模型');
     expect(keyB.rateLimited, 1);
   });
 

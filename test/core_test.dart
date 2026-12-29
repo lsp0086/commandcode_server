@@ -414,7 +414,7 @@ void main() {
       expect(r.retryAfter, 30);
     });
 
-    test('ccRateLimitCooldown:普通 5h / weekly 7d / month 30d', () {
+    test('ccRateLimitCooldown:5h 默认 / weekly 7d / 绝不出现 30 天', () {
       expect(ccRateLimitCooldown(), const Duration(hours: 5));
       expect(
         ccRateLimitCooldown(message: '<429> rate limited'),
@@ -424,9 +424,15 @@ void main() {
         ccRateLimitCooldown(message: '<429> Weekly limit reached'),
         const Duration(days: 7),
       );
+      // 回归:历史 bug —— 文案里出现 monthly / month 曾被推断成 30 天冷却,
+      // 把好 Key 关了一整月。CC 没有月度窗口,必须回到 5 小时。
       expect(
         ccRateLimitCooldown(message: 'monthly quota exceeded'),
-        const Duration(days: 30),
+        const Duration(hours: 5),
+      );
+      expect(
+        ccRateLimitCooldown(message: 'insufficient monthly credits'),
+        const Duration(hours: 5),
       );
       // Retry-After 头部比窗口更长时以头部为准,更短仍按窗口
       expect(
@@ -437,6 +443,83 @@ void main() {
         ccRateLimitCooldown(retryAfter: const Duration(seconds: 30)),
         const Duration(hours: 5),
       );
+      // 任何 Retry-After 都不会越过 7 天硬上限
+      expect(
+        ccRateLimitCooldown(retryAfter: const Duration(days: 30)),
+        const Duration(days: 7),
+      );
+    });
+
+    test('ccRateLimitOf:优先读 rateLimit.window / reset 结构化字段', () {
+      final now = DateTime.utc(2026, 12, 28, 12);
+      // weekly 窗口 + reset 6 小时后 → 冷却 6 小时(不是默认 7 天)
+      final r = ccRateLimitOf(
+        message: '<429> usage limit for your plan reached',
+        body: {
+          'error': {
+            'code': 'RATE_LIMITED',
+            'message': 'usage limit for your plan reached',
+            'rateLimit': {
+              'window': 'weekly',
+              'reset': now.add(const Duration(hours: 6)).millisecondsSinceEpoch ~/ 1000,
+            },
+          },
+        },
+        now: now,
+      );
+      expect(r.window, CcRateLimitWindow.weekly);
+      expect(r.cooldown, const Duration(hours: 6));
+
+      // 结构化窗口 fiveHour,消息里却带 weekly 字样 → 以结构化字段为准
+      final r2 = ccRateLimitOf(
+        message: '<429> weekly limit',
+        body: {
+          'error': {
+            'rateLimit': {'window': 'fiveHour'},
+          },
+        },
+        now: now,
+      );
+      expect(r2.window, CcRateLimitWindow.fiveHour);
+      expect(r2.cooldown, const Duration(hours: 5));
+
+      // reset 已过期 → 回到窗口默认值
+      final r3 = ccRateLimitOf(
+        body: {
+          'error': {
+            'rateLimit': {
+              'window': 'weekly',
+              'reset': now.subtract(const Duration(days: 1)).millisecondsSinceEpoch ~/ 1000,
+            },
+          },
+        },
+        now: now,
+      );
+      expect(r3.cooldown, const Duration(days: 7));
+
+      // 完全没有结构化字段 + 文案无窗口字样 → 5 小时
+      final r4 = ccRateLimitOf(message: 'rate limited', now: now);
+      expect(r4.window, CcRateLimitWindow.fiveHour);
+      expect(r4.cooldown, const Duration(hours: 5));
+    });
+
+    test('ccKeyLevelErrorOf:额度 / 套餐类 400 归为 Key 级错误', () {
+      expect(
+        ccKeyLevelErrorOf(
+          'You have insufficient credits to make this request.',
+        ),
+        CcKeyLevelError.insufficientCredits,
+      );
+      expect(
+        ccKeyLevelErrorOf('Premium credits exhausted'),
+        CcKeyLevelError.premiumCreditsExhausted,
+      );
+      expect(
+        ccKeyLevelErrorOf('Model not in plan: subquadratic/subq-savant-1.5'),
+        CcKeyLevelError.modelNotInPlan,
+      );
+      expect(ccKeyLevelErrorOf('Invalid input: expected string'), isNull);
+      expect(ccKeyLevelErrorOf(null), isNull);
     });
 
     test('errorMessageOf 提取 error.message / message', () {
